@@ -106,17 +106,22 @@ fi
 
 TOOLCHAIN_DIR=${ALICE_TOOLCHAIN:-}
 if [ -z "$TOOLCHAIN_DIR" ]; then
-	# 依次尝试：同目录工具链 → 同目录 ref → 原工程布局的 ../ref
+	# 查找顺序：.toolchain/（build.sh 解压精简包的位置）→ ./toolchain/（完整工具链）
 	for candidate in \
-		"$ROOT_DIR/toolchain" \
-		"$ROOT_DIR/../alice-pusher-bot-zxic/toolchain" \
-		"$ROOT_DIR/../alice-pusher-bot-zxic-main/toolchain"; do
+		"$ROOT_DIR/.toolchain/toolchain" \
+		"$ROOT_DIR/toolchain"; do
 		if [ -x "$candidate/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
 			TOOLCHAIN_DIR="$candidate"
 			break
 		fi
 	done
-	TOOLCHAIN_DIR=${TOOLCHAIN_DIR:-$ROOT_DIR/../alice-pusher-bot-zxic/toolchain}
+	if [ -z "$TOOLCHAIN_DIR" ]; then
+		echo "找不到工具链。推荐直接用构建入口：" >&2
+		echo "  sh build.sh arm              # 使用仓库自带 toolchain.tar.gz" >&2
+		echo "  sh build.sh --from-source    # 从 Buildroot 源码现编（约 1 小时）" >&2
+		echo "也可以显式指定：ALICE_TOOLCHAIN=/path/to/toolchain sh make.sh arm" >&2
+		exit 1
+	fi
 fi
 if [ -x "$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
 	CROSS_BIN="$TOOLCHAIN_DIR/host/usr/bin"

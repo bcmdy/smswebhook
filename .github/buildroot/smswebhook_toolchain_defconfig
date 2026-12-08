@@ -1,0 +1,57 @@
+# smswebhook 交叉工具链配置：ARMv7-A / soft-float / uClibc-ng / 静态
+#
+# 目标设备：中兴 F32 Pro（armv7l, ARMv7-A, soft-float ABI, uClibc 0.9.33.2）
+#
+# 关键约束：必须用 EABI + soft-float，不能用 EABIhf（hard-float）。
+#   实测设备上运行的二进制 ELF flags 为：
+#     Flags: 0x5000200, Version5 EABI, soft-float ABI
+#   hard-float 与 soft-float 的函数调用约定不兼容，换错会产出无法运行的二进制。
+#
+# 用法（在 buildroot 源码根目录）：
+#   cp .github/buildroot/smswebhook_toolchain_defconfig .config
+#   make olddefconfig
+#   make toolchain
+#
+# 注意：本文件只列必要项，其余用 Buildroot 默认值。若某项符号名在所用
+#       Buildroot 版本中不存在，该行会被静默忽略——所以 CI 里必须校验产物
+#       ABI（见 build.yml 的「校验工具链 ABI」步骤），不能只看构建是否成功。
+
+# ---------------------------------------------------------------- 架构 --
+BR2_arm=y
+BR2_cortex_a7=y
+# 纯软件浮点：必须同时选 EABI + SOFT_FLOAT
+BR2_ARM_EABI=y
+BR2_ARM_SOFT_FLOAT=y
+BR2_ARM_INSTRUCTIONS_ARM=y
+
+# ------------------------------------------------------------- 工具链后端 --
+BR2_TOOLCHAIN_BUILDROOT=y
+BR2_TOOLCHAIN_BUILDROOT_VENDOR="buildroot"
+BR2_TOOLCHAIN_BUILDROOT_UCLIBC=y
+
+# 只要 C，不编 C++ / Fortran / D，显著缩短构建时间
+BR2_TOOLCHAIN_BUILDROOT_CXX=n
+BR2_TOOLCHAIN_BUILDROOT_FORTRAN=n
+BR2_TOOLCHAIN_BUILDROOT_DLANG=n
+
+# GCC / binutils 版本（2026.08 系列实际可选的稳定版本）
+BR2_GCC_VERSION_14_X=y
+BR2_BINUTILS_VERSION_2_45_X=y
+
+# 不需要 wchar / locale / SSP，进一步省时间
+BR2_TOOLCHAIN_BUILDROOT_LOCALE=n
+BR2_TOOLCHAIN_BUILDROOT_WCHAR=n
+BR2_TOOLCHAIN_BUILDROOT_USE_SSP=n
+BR2_ENABLE_LOCALE=n
+
+# 不装调试器
+BR2_PACKAGE_GDB=n
+BR2_PACKAGE_GDB_SERVER=n
+
+# ---------------------------------------------------------------- 产物 --
+# 只需要工具链本身，不生成根文件系统镜像
+BR2_INIT_NONE=y
+BR2_TARGET_ROOTFS_TAR=n
+BR2_TARGET_GENERIC_GETTY_PORT=""
+BR2_ENABLE_DEBUG=n
+BR2_STRIP_strip=y

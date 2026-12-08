@@ -51,15 +51,19 @@ sh scripts/test_response_buffer.sh output/smswebhook-host
 ### 需要重新生成工具链包时
 
 `toolchain.tar.gz` 是从完整 Buildroot 工具链里提取的最小集合（只含 sysroot + libgcc +
-gcc driver）。如果换了完整工具链，可以重新生成：
+gcc driver）。需要重建时，直接从 Buildroot 源码编译——**不依赖任何第三方成品**
+（设备是 soft-float ABI，而公开预编译工具链都是 hard-float，用不了）：
 
 ```sh
-# 用本地完整工具链重新打包并编译
-sh build.sh --gen-toolchain --tc-dir ../alice-pusher-bot-zxic/toolchain
+# 从源码编译工具链并验证（约 1 小时）
+sh build.sh --from-source
 
-# 只打包，不编译
-sh build.sh --gen-toolchain --tc-dir /path/to/toolchain --pack-only
+# 只编工具链，不编程序
+sh build.sh --from-source --pack-only
 ```
+
+也可以从 CI 生成：Actions 页面手动触发 workflow，勾选 `regen_toolchain`，
+下载 `toolchain-tar-gz` artifact。
 
 `sh build.sh --help` 查看全部选项。
 

@@ -2,16 +2,20 @@
 # smswebhook 构建入口。
 #
 # 用法：
-#   sh build.sh                 # 默认：用仓库里的 toolchain.tar.gz 编译 ARM
-#   sh build.sh --with-repo-tc  # 同上（显式）
-#   sh build.sh --gen-toolchain # 先用本地完整工具链生成 toolchain.tar.gz，再编译
-#   sh build.sh host            # 编译主机测试版（x86_64，用于本地跑测试）
-#   sh build.sh all             # 主机版 + ARM 版
+#   sh build.sh                  # 默认：用仓库里的 toolchain.tar.gz 编译 ARM
+#   sh build.sh --with-repo-tc   # 同上（显式）
+#   sh build.sh --gen-toolchain  # 从本地已有的完整工具链提取精简包，再编译
+#   sh build.sh --from-source    # 从 Buildroot 源码现编工具链，再编译（约 1 小时）
+#   sh build.sh host             # 编译主机测试版（x86_64，用于本地跑测试）
+#   sh build.sh all              # 主机版 + ARM 版
 #
-# 工具链获取的两种模式：
-#   --with-repo-tc  直接使用已入库的 ./toolchain.tar.gz（CI 默认走这条，快）
-#   --gen-toolchain 从完整 Buildroot 工具链现场提取最小集合并打包（需本地有
-#                   完整工具链，见 scripts/pack-toolchain.sh）
+# 工具链获取的三种模式：
+#   --with-repo-tc   直接使用已入库的 ./toolchain.tar.gz（CI 默认走这条，最快）
+#   --gen-toolchain  从"本地已有的完整 Buildroot 工具链"提取最小集并打包
+#                    （见 scripts/pack-toolchain.sh）
+#   --from-source    从 Buildroot 源码真正编译 soft-float + uClibc 工具链
+#                    （见 scripts/build-toolchain.sh；设备是 ARMv7-A + soft-float
+#                      ABI，没有官方预编译分发包，只能用这条自行构建）
 #
 # 无论哪种模式，最终都解压到 .toolchain/，再交给 make.sh 编译。
 set -eu
@@ -22,6 +26,7 @@ TC_MODE=repo
 TARBALL="$ROOT/toolchain.tar.gz"
 TC_DIR="$ROOT/.toolchain"
 FULL_TC=""
+BR_VERSION=2026.08.2
 
 usage() {
 	cat <<'EOF'
@@ -33,15 +38,23 @@ usage() {
   all          两者都编
 
 工具链选项:
-  --with-repo-tc    使用仓库内的 toolchain.tar.gz（默认）
-  --gen-toolchain   从本地完整工具链重新生成 toolchain.tar.gz
+  --with-repo-tc    使用仓库内的 toolchain.tar.gz（默认，最快）
+  --gen-toolchain   从本地已有的完整工具链提取精简包
+  --from-source     从 Buildroot 源码现编工具链（约 1 小时，最可靠）
   --pack-only       只生成 toolchain.tar.gz，不编译
   --tc-dir <路径>   指定本地完整工具链目录（配合 --gen-toolchain）
   --tarball <路径>  指定 toolchain.tar.gz 路径
+  --br-version <v>  Buildroot 版本（配合 --from-source，默认 2026.08.2）
+
+说明:
+  设备是 ARMv7-A + soft-float ABI + uClibc，而公开的预编译工具链
+  （如 Bootlin armv7-eabihf）都是 hard-float，ABI 不兼容。
+  因此本仓库自带 toolchain.tar.gz；需要重建时用 --from-source。
 
 示例:
-  sh build.sh --gen-toolchain --tc-dir ../alice-pusher-bot-zxic/toolchain
-  sh build.sh --with-repo-tc arm
+  sh build.sh                              # 用仓库自带包编译
+  sh build.sh --from-source arm            # 从源码编工具链再编译
+  sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain
   sh build.sh all
 EOF
 }
@@ -60,10 +73,21 @@ while [ $# -gt 0 ]; do
 		TC_MODE=gen
 		shift
 		;;
-	--pack-only)
-		TC_MODE=gen
-		PACK_ONLY=1
+	--from-source)
+		TC_MODE=source
 		shift
+		;;
+	--pack-only)
+		# --from-source --pack-only 表示"只编工具链，不编程序"
+		PACK_ONLY=1
+		if [ "$TC_MODE" != "source" ]; then
+			TC_MODE=gen
+		fi
+		shift
+		;;
+	--br-version)
+		BR_VERSION=$2
+		shift 2
 		;;
 	--tc-dir)
 		FULL_TC=$2
@@ -87,7 +111,18 @@ done
 
 # ------------------------------------------------------------------ 准备工具链 --
 prepare_toolchain() {
-	if [ "$TC_MODE" = "gen" ]; then
+	if [ "$TC_MODE" = "source" ]; then
+		echo "== 模式：从 Buildroot 源码现编工具链（约 1 小时）=="
+		echo "   Buildroot 版本: $BR_VERSION"
+		if [ -n "$FULL_TC" ]; then
+			# 允许复用已下载/已编译的 Buildroot 目录
+			echo "   复用已有 Buildroot 工作目录: $FULL_TC"
+			BR_WORK=$FULL_TC sh "$ROOT/scripts/build-toolchain.sh" \
+				"$BR_VERSION" "$TARBALL"
+		else
+			sh "$ROOT/scripts/build-toolchain.sh" "$BR_VERSION" "$TARBALL"
+		fi
+	elif [ "$TC_MODE" = "gen" ]; then
 		echo "== 模式：从本地完整工具链生成 toolchain.tar.gz =="
 		if [ -n "$FULL_TC" ]; then
 			sh "$ROOT/scripts/pack-toolchain.sh" "$FULL_TC" "$TARBALL"
@@ -99,8 +134,8 @@ prepare_toolchain() {
 		if [ ! -f "$TARBALL" ]; then
 			echo "缺少 $TARBALL" >&2
 			echo "先执行以下之一：" >&2
+			echo "  sh build.sh --from-source      # 从 Buildroot 源码现编（约 1 小时）" >&2
 			echo "  sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain" >&2
-			echo "  或从 Release 下载后放到仓库根目录" >&2
 			exit 1
 		fi
 	fi

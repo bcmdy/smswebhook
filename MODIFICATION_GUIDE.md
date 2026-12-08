@@ -365,8 +365,9 @@ toolchain/
         sysroot/                                     ← 目标 sysroot
 ```
 
-**获取方式**：位于原工具包 `zxic-smsims-kit` 的同级仓库
-`alice-pusher-bot-zxic/toolchain/`（7509 个文件，121.80 MB）。
+**获取方式**：这类完整工具链来自厂商（中兴）的 Buildroot 定制构建，**没有公开的
+官方分发渠道**。本仓库因此不依赖它，而是自带精简包 `toolchain.tar.gz`，
+需要重建时用 `sh build.sh --from-source` 从 Buildroot 源码现编（见 6.4 节）。
 
 ### 4.1.1 仓库内的精简工具链（推荐）
 
@@ -419,9 +420,8 @@ sh build.sh --help      # 全部选项
 TOOLCHAIN_DIR=${ALICE_TOOLCHAIN:-}
 if [ -z "$TOOLCHAIN_DIR" ]; then
     for candidate in \
-        "$ROOT_DIR/toolchain" \
-        "$ROOT_DIR/../alice-pusher-bot-zxic/toolchain" \
-        "$ROOT_DIR/../alice-pusher-bot-zxic-main/toolchain"; do
+        "$ROOT_DIR/.toolchain/toolchain" \
+        "$ROOT_DIR/toolchain"; do
         [ -x "$candidate/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ] \
             && TOOLCHAIN_DIR="$candidate" && break
     done
@@ -602,14 +602,20 @@ adb shell /mnt/userdata/smswebhook/start.sh
 
 GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省事的方案。
 
-### 6.2 工具链的获取方式（已改为入库精简包）
+### 6.2 工具链的获取方式
 
 | 方案 | 做法 | 结论 |
 |---|---|---|
 | **入库精简包（采用）** | `toolchain.tar.gz` 4 MB 提交进仓库 | ✅ clone 即编译，CI 零下载 |
-| 放 Release 下载 121 MB | 体积大、要额外维护上传 | 仅作备选 |
+| **从 Buildroot 源码现编** | `sh build.sh --from-source` | ✅ 完全自给自足，但要 ~1 小时 |
+| 用 Bootlin 等预编译工具链 | `armv7-eabihf` 是 **hard-float** | ❌ ABI 与设备不兼容 |
 | 只用 apt `gcc-arm-linux-gnueabi` | glibc sysroot，ABI 不匹配 | ❌ 单独用不行 |
 
+> **为什么必须自己构建**：设备二进制实测 ELF flags 为
+> `Version5 EABI, soft-float ABI`，而 Bootlin 等公开预编译工具链只提供
+> `armv7-eabihf`（hard-float）。两者函数调用约定不兼容，换用会产出
+> 无法运行或行为异常的二进制。**soft-float + uClibc 没有官方成品分发包**。
+>
 > **关键点**：apt 的 `arm-linux-gnueabi-gcc` 只当**编译前端**，`--sysroot` 指向
 > 精简包里的 uClibc sysroot。目标 ABI 由 sysroot 决定，与前端 glibc 无关，
 > 产物是纯静态 uClibc 程序（已实测验证，BuildID 可复现）。
@@ -625,7 +631,7 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 |---|---|
 | `host-test` | `sh build.sh host` + 跑 `scripts/test_response_buffer.sh` |
 | `arm-build` | 装 apt 前端 → 用仓库内 `toolchain.tar.gz` 编译 → 校验 ELF → 上传 artifact |
-| `regen-toolchain` | 手动触发：下载完整工具链重新生成 `toolchain.tar.gz` 并上传 |
+| `regen-toolchain` | 手动触发：从 Buildroot 源码现编工具链（带缓存，约 40~90 分钟），上传新包 |
 | `release` | 打 tag 时把产物挂到 Release |
 
 关键步骤摘录：
@@ -654,24 +660,44 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 
 ### 6.4 重新生成 toolchain.tar.gz
 
-两种方式：
-
-**方式 A：本地生成（推荐）**
+**方式 A：从 Buildroot 源码现编（不依赖任何第三方成品）**
 
 ```sh
-# 从同级仓库的完整工具链重新打包，并立即编译验证
-sh build.sh --gen-toolchain --tc-dir ../alice-pusher-bot-zxic/toolchain
-# 只打包不编译
-sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain --pack-only
+# 编译工具链并立即用它编译一遍程序验证（约 1 小时）
+sh build.sh --from-source
+
+# 只编工具链，不编程序
+sh build.sh --from-source --pack-only
+
+# 指定 Buildroot 版本
+sh build.sh --from-source --br-version 2026.08.2
 ```
 
-生成后把 `toolchain.tar.gz` 提交进仓库即可。
+底层调用 `scripts/build-toolchain.sh`，它会：
+
+1. 下载并解压指定版本的 Buildroot 源码到 `.buildroot/`
+2. 应用 `.github/buildroot/smswebhook_toolchain_defconfig`
+3. `make olddefconfig` 后**显式校验** `BR2_ARM_EABI` / `BR2_ARM_SOFT_FLOAT` /
+   `BR2_TOOLCHAIN_BUILDROOT_UCLIBC` 确实生效（防止符号名变更导致静默落成 hard-float）
+4. `make toolchain`
+5. **编译一个测试程序并用 readelf 验证 ELF flags 必须是 `soft-float ABI`**，
+   不符直接失败
+6. 提取精简包（sysroot + libgcc + gcc driver）打成 `toolchain.tar.gz`
+
+> 第 3、5 步是这个脚本的核心价值：Buildroot 对未知配置符号是**静默忽略**的，
+> 如果只检查 `make` 是否成功，可能编出 ABI 错误的工具链却浑然不觉。
 
 **方式 B：CI 里生成**
 
-把完整工具链（`tar czf toolchain-full.tar.gz toolchain/`）传到 Release，然后在
-Actions 页面手动触发 workflow，勾选 `regen_toolchain`，下载 `toolchain-tar-gz`
-artifact 后提交。地址用仓库变量 `FULL_TOOLCHAIN_URL` 指定。
+Actions 页面手动触发 workflow，勾选 `regen_toolchain`。CI 会缓存
+`.buildroot/dl` 与 `output/`，重复构建明显更快；成功后下载 `toolchain-tar-gz`
+artifact，把 `toolchain.tar.gz` 提交进仓库。
+
+**方式 C：从已有的完整工具链提取**（仅当你手头正好有一套同构工具链）
+
+```sh
+sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain
+```
 
 ### 6.5 本地验证方法
 
@@ -954,6 +980,6 @@ nc -l 8888
 | 名称 | arm-buildroot-linux-uclibcgnueabi |
 | GCC | 4.9.3 |
 | libc | uClibc（与设备 0.9.33.2 同族） |
-| 位置 | `alice-pusher-bot-zxic/toolchain/` |
+| 位置 | 本仓库 `toolchain.tar.gz`（精简包）或 `--from-source` 现编 |
 | 大小 | 7,509 文件 / 121.80 MB |
 | 结构 | `host/usr/bin/`（编译器）+ `host/usr/arm-buildroot-linux-uclibcgnueabi/sysroot/`（sysroot） |
