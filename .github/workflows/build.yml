@@ -1,10 +1,19 @@
 name: 构建 smswebhook
 
-# 目标设备是 ARMv7-A / soft-float / uClibc。工具链以精简包 toolchain.tar.gz
-# 形式随仓库提供（约 4 MB，只含 sysroot + libgcc + gcc driver）。
+# 目标设备是 ARMv7-A / soft-float / uClibc。
 #
-# 这套 soft-float + uClibc 组合没有官方预编译分发包（Bootlin 只有 hard-float
-# 的 armv7-eabihf，ABI 不兼容），所以需要重建时由 CI 从 Buildroot 源码现编。
+# 流水线结构（串行依赖，保证「用哪个工具链编译」是明确的）：
+#
+#   host-test ───────────────────────────────┐  (独立，快速失败)
+#                                            │
+#   toolchain ──> arm-build ──> release      │
+#   (准备工具链)    (用它编译)     (打 tag 时)
+#
+# toolchain job 有两种来源，由手动触发时的 regen_toolchain 开关决定：
+#   · 不勾选：直接用仓库内 toolchain.tar.gz（秒级，日常构建）
+#   · 勾选：  从 Buildroot 源码现编（约 40~90 分钟）
+# 两种情况下 arm-build 都通过 artifact 拿到 toolchain job 产出的包再编译，
+# 这样「本次构建用的是哪个工具链」始终明确、可追溯。
 on:
   push:
     branches: ['**']
@@ -25,7 +34,6 @@ permissions:
   contents: read
 
 env:
-  # Buildroot 版本，重建工具链时使用
   BUILDROOT_VERSION: '2026.08.2'
 
 jobs:
@@ -74,39 +82,146 @@ jobs:
             regression.log
           if-no-files-found: warn
 
+  # ---------------------------------------------------------------- 准备工具链 --
+  # 产出唯一的 toolchain.tar.gz artifact，供下游 arm-build 使用。
+  toolchain:
+    name: 准备工具链
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # ---- 路径 A：从仓库内已有的精简包取用（日常构建）----
+      - name: 校验仓库内 toolchain.tar.gz
+        if: github.event_name != 'workflow_dispatch' || !inputs.regen_toolchain
+        run: |
+          set -euxo pipefail
+          test -f toolchain.tar.gz
+          ls -lh toolchain.tar.gz
+          SIZE=$(stat -c%s toolchain.tar.gz)
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "::error::toolchain.tar.gz 仅 $SIZE 字节，疑似损坏或被占位文件替换"
+            exit 1
+          fi
+          tar tzf toolchain.tar.gz >/dev/null
+          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
+          # 确认包内确实有 gcc driver 与 sysroot 的核心文件
+          tar tzf toolchain.tar.gz | grep -q 'arm-buildroot-linux-uclibcgnueabi-gcc$'
+          tar tzf toolchain.tar.gz | grep -q 'sysroot/usr/lib/libc.a$'
+
+      # ---- 路径 B：从 Buildroot 源码现编（勾选 regen_toolchain）----
+      - name: 安装 Buildroot 依赖
+        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex bc libncurses-dev \
+            python3 perl cpio rsync unzip file wget ca-certificates
+          gcc --version | head -1
+          bison --version | head -1
+
+      - name: 缓存 Buildroot 下载与构建
+        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
+        uses: actions/cache@v4
+        with:
+          # 工具链编译很慢，源码下载与已编目标文件可缓存，显著缩短重建时间
+          path: |
+            .buildroot/dl
+            .buildroot/buildroot-${{ env.BUILDROOT_VERSION }}/output
+          key: buildroot-tc-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
+          restore-keys: |
+            buildroot-tc-${{ env.BUILDROOT_VERSION }}-
+
+      - name: 从 Buildroot 源码编译工具链
+        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
+        run: |
+          set -euxo pipefail
+          chmod +x scripts/build-toolchain.sh
+          # 脚本内部会强制校验产物 ABI 必须是 soft-float，不符直接失败
+          sh scripts/build-toolchain.sh "$BUILDROOT_VERSION" "$PWD/toolchain.tar.gz" \
+            2>&1 | tee toolchain-build.log
+          ls -lh toolchain.tar.gz
+          tar tzf toolchain.tar.gz >/dev/null
+
+      # ---- 两条路径汇合：统一做完整性校验并记录指纹 ----
+      - name: 确认最终工具链包并记录指纹
+        run: |
+          set -euxo pipefail
+          test -f toolchain.tar.gz
+          tar tzf toolchain.tar.gz >/dev/null
+          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
+          ls -lh toolchain.tar.gz
+          sha256sum toolchain.tar.gz | tee toolchain-sha256.txt
+
+      - name: 失败时输出日志
+        if: failure()
+        run: |
+          echo "===== toolchain-build.log 尾部 ====="
+          tail -n 120 toolchain-build.log 2>/dev/null || echo "(无，可能走的是仓库包路径)"
+          echo "===== Buildroot 最终 .config 的 ABI 相关项 ====="
+          if [ -f ".buildroot/buildroot-$BUILDROOT_VERSION/.config" ]; then
+            grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)' \
+                 ".buildroot/buildroot-$BUILDROOT_VERSION/.config" || true
+          else
+            echo "(无 .config，说明本次未从源码编译)"
+          fi
+
+      - name: 上传工具链日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-build-log
+          path: toolchain-build.log
+          if-no-files-found: warn
+
+      - name: 上传工具链包
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain
+          path: |
+            toolchain.tar.gz
+            toolchain-sha256.txt
+          if-no-files-found: error
+
   # -------------------------------------------------------- ARM/uClibc 交叉编译 --
+  # 明确依赖 toolchain job：始终使用本次流水线产出的工具链，而非仓库里的旧包。
   arm-build:
     name: ARM/uClibc 交叉编译
+    needs: [toolchain]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
+      - name: 取得工具链包
+        uses: actions/download-artifact@v4
+        with:
+          name: toolchain
+          path: .
+
+      - name: 校验取到的工具链包
+        run: |
+          set -euxo pipefail
+          # 删掉 checkout 自带的仓库版本，确保用的一定是 toolchain job 产出的
+          test -f toolchain.tar.gz
+          test -f toolchain-sha256.txt
+          sha256sum -c toolchain-sha256.txt
+          ls -lh toolchain.tar.gz
+          tar tzf toolchain.tar.gz >/dev/null
+
       - name: 安装交叉编译前端
         run: |
           set -euxo pipefail
-          # 编译前端用 apt 的 arm-linux-gnueabi-gcc；目标 ABI 由 toolchain.tar.gz
-          # 里的 uClibc sysroot 决定，与此前端的 glibc 无关。
+          # 编译前端用 apt 的 arm-linux-gnueabi-gcc；目标 ABI 由工具链包里的
+          # uClibc sysroot 决定，与此前端的 glibc 无关。
           # 不用 SDK 自带 gcc 4.9.3：其 cc1 依赖 libmpfr.so.4，新版 Ubuntu 已移除。
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             make python3 curl file gcc-arm-linux-gnueabi
           arm-linux-gnueabi-gcc --version | head -1
-
-      - name: 校验仓库内 toolchain.tar.gz
-        run: |
-          set -euxo pipefail
-          test -f toolchain.tar.gz
-          ls -lh toolchain.tar.gz
-          # 体积异常说明包损坏或被占位文件替换
-          SIZE=$(stat -c%s toolchain.tar.gz)
-          if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::toolchain.tar.gz 仅 $SIZE 字节，疑似损坏"
-            exit 1
-          fi
-          tar tzf toolchain.tar.gz >/dev/null
-          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
 
       - name: 交叉编译
         run: |
@@ -126,6 +241,13 @@ jobs:
           fi
           "$READELF" -h output/smswebhook | grep -E 'Class|Data|Machine|Type'
           "$READELF" -h output/smswebhook | grep -q 'Machine:.*ARM'
+          # 关键：必须是 soft-float ABI，与设备一致
+          FLAGS=$("$READELF" -h output/smswebhook | sed -n 's/.*Flags: *//p' | head -1)
+          echo "ELF flags: $FLAGS"
+          case "$FLAGS" in
+          *soft-float*) echo "OK: soft-float ABI" ;;
+          *) echo "::error::期望 soft-float ABI，实际为 $FLAGS"; exit 1 ;;
+          esac
           if "$READELF" -l output/smswebhook | grep -q INTERP; then
             echo "::error::产物包含 PT_INTERP，不是静态链接"
             exit 1
@@ -155,92 +277,6 @@ jobs:
             cross-build.log
           if-no-files-found: error
 
-  # ------------------------- 可选：从 Buildroot 源码重新编译工具链（约 1 小时）--
-  regen-toolchain:
-    name: 从源码重建 toolchain.tar.gz
-    if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 Buildroot 依赖
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bison flex bc libncurses-dev \
-            python3 perl cpio rsync unzip file wget ca-certificates
-          gcc --version | head -1
-          bison --version | head -1
-
-      - name: 缓存 Buildroot 下载与构建
-        # 工具链编译很慢，源码下载与已编目标文件可缓存，显著缩短重建时间
-        uses: actions/cache@v4
-        with:
-          path: |
-            .buildroot/dl
-            .buildroot/buildroot-${{ env.BUILDROOT_VERSION }}/output
-          key: buildroot-tc-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
-          restore-keys: |
-            buildroot-tc-${{ env.BUILDROOT_VERSION }}-
-
-      - name: 从源码编译工具链
-        run: |
-          set -euxo pipefail
-          chmod +x scripts/build-toolchain.sh
-          # 脚本内部会强制校验产物 ABI 必须是 soft-float，不符直接失败
-          sh scripts/build-toolchain.sh "$BUILDROOT_VERSION" "$PWD/toolchain.tar.gz" \
-            2>&1 | tee toolchain-build.log
-          ls -lh toolchain.tar.gz
-          tar tzf toolchain.tar.gz >/dev/null
-          sha256sum toolchain.tar.gz | tee toolchain-sha256.txt
-
-      - name: 用新工具链验证编译
-        run: |
-          set -euxo pipefail
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi file
-          rm -rf .build output .toolchain
-          sh build.sh --with-repo-tc arm 2>&1 | tee verify-build.log
-          file output/smswebhook
-          ls -l output/smswebhook
-          # 再次确认最终产物是 soft-float
-          arm-linux-gnueabi-readelf -h output/smswebhook | grep -E 'Machine|Flags'
-
-      - name: 失败时输出日志
-        if: failure()
-        run: |
-          echo "===== toolchain-build.log 尾部 ====="
-          tail -n 120 toolchain-build.log 2>/dev/null || echo "(空)"
-          echo "===== verify-build.log 尾部 ====="
-          tail -n 60 verify-build.log 2>/dev/null || echo "(空)"
-          echo "===== Buildroot 最后的 defconfig 差异 ====="
-          if [ -f .buildroot/buildroot-$BUILDROOT_VERSION/.config ]; then
-            grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)' \
-                 .buildroot/buildroot-$BUILDROOT_VERSION/.config || true
-          fi
-
-      - name: 上传工具链日志
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolchain-build-log
-          path: |
-            toolchain-build.log
-            verify-build.log
-          if-no-files-found: warn
-
-      - name: 上传新的 toolchain.tar.gz
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolchain-tar-gz
-          path: |
-            toolchain.tar.gz
-            toolchain-sha256.txt
-          if-no-files-found: error
-
   # 发布：仅在打 tag 时把产物挂到 Release
   release:
     name: 发布 Release
@@ -256,12 +292,20 @@ jobs:
           name: smswebhook-arm
           path: dist
 
+      - name: 下载工具链包
+        uses: actions/download-artifact@v4
+        with:
+          name: toolchain
+          path: toolchain-out
+
       - name: 重命名产物
         run: |
           set -eux
-          ls -l dist
+          ls -l dist toolchain-out
           cp dist/smswebhook "dist/smswebhook-${{ github.ref_name }}"
           sha256sum "dist/smswebhook-${{ github.ref_name }}" >> dist/sha256.txt
+          # 一并记录本次 Release 使用的工具链指纹，便于溯源
+          cp toolchain-out/toolchain-sha256.txt "dist/toolchain-sha256.txt"
 
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
@@ -269,3 +313,4 @@ jobs:
           files: |
             dist/smswebhook-${{ github.ref_name }}
             dist/sha256.txt
+            dist/toolchain-sha256.txt
