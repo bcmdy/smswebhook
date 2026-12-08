@@ -27,8 +27,13 @@ on:
         default: false
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # 重建工具链要跑 40~90 分钟，若和普通构建共用并发组，
+  # 期间任何一次 push 或手动触发都会把它取消掉，白费一小时。
+  # 因此按「是否重建工具链」分到不同的并发组：
+  #   · 重建工具链：独立组，且 cancel-in-progress=false，不会被别人取消
+  #   · 普通构建：同分支共用一组，保留取消旧运行以节省资源
+  group: build-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' && inputs.regen_toolchain) && 'regen' || 'normal' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.regen_toolchain) }}
 
 permissions:
   contents: read
