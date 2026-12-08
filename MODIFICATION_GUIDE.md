@@ -46,7 +46,7 @@
 新版二进制（kit 里编译好的）  860,744 B  md5=b8276d2b2620762e...
 ```
 
-**新版二进制已修复下面第二节的问题 1~3，但问题 4（缓冲区）仍存在**，需要在本仓库改源码后重新编译。
+**新版二进制已修复下面第二节的问题 1~3；问题 4（缓冲区）也已在本仓库源码修复（见 4.5 节），并配有回归测试 `scripts/test_response_buffer.sh`。**
 
 ---
 
@@ -132,7 +132,24 @@ if (strcmp(platform, "custom") == 0 && verify_key) {
 
 ---
 
-### 问题 4：响应缓冲区只有 1024 B → ❌ **仍未修复，本次要改**
+### 问题 4：响应缓冲区只有 1024 B → ✅ **本仓库源码已修复**
+
+#### 4.0 当前状态
+
+已修复，改动如下（`src/webhook.c`）：
+
+| 位置 | 修改后 |
+|---|---|
+| 文件顶部 | 新增 `#define SW_RESP_BUF 8192` |
+| `post_body()` 缓冲区分配 | `response = (char *)malloc(SW_RESP_BUF);` |
+| 读取循环上限 | `if (response_len >= SW_RESP_BUF - 1)` |
+| 单次读取长度 | `SW_RESP_BUF - 1 - response_len` |
+| 响应头不完整时 | 明确报 `响应头不完整(已读 N B, 缓冲区 8192 B)`，不再把响应头当响应体校验 |
+| 校验失败日志 | `message[600]`、`%.400s`，并附上实际读到长度与声明的 `Content-Length` |
+
+缓冲区大小只需改 `SW_RESP_BUF` 这一处。回归测试见 `scripts/test_response_buffer.sh`。
+
+> 以下 4.1~4.6 保留为问题分析与修改依据，供后续排查参考。
 
 #### 4.1 问题定位
 
@@ -358,13 +375,19 @@ TOOLCHAIN_DIR=${ALICE_TOOLCHAIN:-}
 if [ -z "$TOOLCHAIN_DIR" ]; then
     for candidate in \
         "$ROOT_DIR/toolchain" \
-        "$ROOT_DIR/ref/alice-pusher-bot-zxic-main/toolchain" \
-        "$ROOT_DIR/../ref/alice-pusher-bot-zxic-main/toolchain"; do
-        [ -d "$candidate" ] && TOOLCHAIN_DIR="$candidate" && break
+        "$ROOT_DIR/../alice-pusher-bot-zxic/toolchain" \
+        "$ROOT_DIR/../alice-pusher-bot-zxic-main/toolchain"; do
+        [ -x "$candidate/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ] \
+            && TOOLCHAIN_DIR="$candidate" && break
     done
 fi
-SDK_CC="$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
+# ALICE_TOOLCHAIN 既可以指向工具链根目录，也可以直接指向 host/usr/bin
+CROSS_PREFIX="$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-"
+SDK_CC="${CROSS_PREFIX}gcc"
 ```
+
+`strip` / `readelf` 也优先使用工具链自带的同名工具，不再依赖宿主 PATH 里存在
+`arm-linux-gnueabi-strip`。
 
 **所以有两种用法**：
 
@@ -377,6 +400,16 @@ sh make.sh arm
 cp -r /path/to/toolchain ./toolchain
 sh make.sh arm
 ```
+
+### 4.2.1 编译前端（`CC`）的选择
+
+目标 ABI 由 `--sysroot` 与 `-B` 决定，与编译前端版本无关。`make.sh` 的默认规则：
+
+| 情况 | 使用的 `CC` |
+|---|---|
+| 宿主存在 `arm-linux-gnueabi-gcc`（CI 走这条） | `arm-linux-gnueabi-gcc` |
+| 否则 | 工具链自带的 `arm-buildroot-linux-uclibcgnueabi-gcc` |
+| 显式传 `CC=...` | 以传入值为准 |
 
 ### 4.3 编译命令
 
@@ -521,85 +554,76 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 
 | 方案 | 做法 | 优缺点 |
 |---|---|---|
-| **A（推荐）** | 把 121.8 MB 的 toolchain 打包放 GitHub Release | 稳定、一次性上传、Actions 里 wget 下载 |
+| **A（推荐）** | 把 121.8 MB 的 toolchain 打包放 GitHub Release | 稳定、一次性上传、Actions 里 curl 下载 |
 | B | 提交到仓库（Git LFS） | 仓库会很大，clone 慢 |
-| C | Actions 里 `apt install gcc-arm-linux-gnueabi` | ⚠️ glibc 版，与设备 uClibc 不匹配，**不推荐** |
+| C | Actions 里 `apt install gcc-arm-linux-gnueabi` | ⚠️ 只能当**编译前端**，不能替代 sysroot |
 
-### 6.3 示例 workflow
+> **重要更正**：方案 C 单独用不行（apt 版是 glibc sysroot）。但**本仓库的做法是
+> 组合使用**——用 apt 的 `arm-linux-gnueabi-gcc` 当编译前端，`--sysroot` 指到
+> Buildroot 工具链的 uClibc sysroot。目标 ABI 由 sysroot 和 `-B` 决定，与前端
+> glibc 无关，产物仍是纯静态 uClibc 程序（已实测验证）。
+>
+> 直接用 SDK 自带的 gcc 4.9.3 反而不可行：它的 `cc1` 依赖 `libmpfr.so.4`，
+> 而 Ubuntu 22.04 已不再提供该库。
+>
+> `make.sh` 已按此策略自动选择 `CC`（见 4.2.1 节）。
 
-保存为 `.github/workflows/build.yml`：
+### 6.3 实际使用的 workflow
+
+仓库里的 `.github/workflows/build.yml` 就是最终版本，三个 job：
+
+| job | 作用 |
+|---|---|
+| `host-test` | 编译 `output/smswebhook-host`，跑 `scripts/test_response_buffer.sh` |
+| `arm-build` | 下载工具链 → 交叉编译 → 校验 ELF → 上传 artifact |
+| `release` | 打 tag 时把产物挂到 Release |
+
+关键步骤摘录：
 
 ```yaml
-name: Build smswebhook (ARM32)
-
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download toolchain
+      - name: 下载并解压工具链
         run: |
-          # 方式 1：从 Releases 下载（推荐）
-          wget -q https://github.com/bcmdy/smswebhook/releases/download/toolchain-v1/toolchain.tar.gz
-          tar xzf toolchain.tar.gz
-          chmod -R +x toolchain/host/usr/bin/
+          set -euxo pipefail
+          mkdir -p toolchain
+          curl -fL --retry 3 -o toolchain.tar.gz "$TOOLCHAIN_URL"
+          tar xzf toolchain.tar.gz -C toolchain
+          # Windows 打包会丢执行位，统一补回
+          find toolchain -type d -name bin -exec sh -c 'chmod -R +x "$1"/*' _ {} \;
 
-      - name: Verify toolchain
+      - name: 交叉编译
         run: |
-          ./toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc --version
-
-      - name: Build
-        run: |
+          set -euxo pipefail
+          rm -rf .build output          # 删旧产物，防止失败时校验蒙混过关
           export ALICE_TOOLCHAIN="$PWD/toolchain"
-          sh make.sh arm
-
-      - name: Verify output
-        run: |
-          file output/smswebhook
-          readelf -h output/smswebhook | grep -E "Class|Data|Machine|Type"
-          ls -l output/smswebhook
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: smswebhook-arm
-          path: output/smswebhook
-          retention-days: 30
+          sh make.sh arm 2>&1 | tee cross-build.log
 ```
+
+校验步骤除了 `file` / `readelf`，还检查：
+
+- `Machine: ARM`（架构没搞错）
+- 无 `PT_INTERP`（确实是静态链接）
+- 大小下限 300 KB（防止没编进 `sqlite3.c`）
 
 ### 6.4 工具链打包上传的步骤
 
-在本地（Windows）执行：
+在 Linux / WSL 下打包（Windows 的 tar 会丢执行位）：
 
-```powershell
-# 1. 打包（注意保留权限位——Windows 打包会丢失执行位）
-# 建议在 WSL 或 Linux 下打包：
+```sh
 tar czf toolchain.tar.gz toolchain/
-
-# 2. 或用 7-Zip 打包成 .tar.gz（Windows 下可行，但权限位可能丢失）
-# Actions 里用 chmod -R +x 补救
+gh release create toolchain-v1 toolchain.tar.gz    # 或用网页上传
 ```
 
-**重要**：Windows 的 tar/zip 会丢失 Unix 权限位，务必在 Actions 里
-`chmod -R +x toolchain/host/usr/bin/` 补救。
+workflow 里已用 `find ... -exec chmod +x` 兜底，即使权限位丢失也能补救。
+下载地址默认写死在 workflow 的 `TOOLCHAIN_URL`，可用仓库变量 `TOOLCHAIN_URL` 覆盖。
 
 ### 6.5 备选：用 Docker 镜像
 
-如果不想传 121 MB 工具链，也可以找现成的 buildroot 工具链镜像：
+如果不想传 121 MB 工具链，可以在 CI 里直接用已装好依赖的镜像。本仓库验证时
+用的就是 `ubuntu:22.04` + `apt install arm-linux-gnueabi-gcc` 前端 + 挂载
+Buildroot sysroot。
 
-```yaml
-- name: Build in container
-  uses: docker://ghcr.io/some-org/buildroot-toolchain:latest
-```
-
-需要自己找匹配 uClibc 的镜像，不如方案 A 可控。
+注意：**旧版 SDK gcc 4.9.3 的 `cc1` 需要 `libmpfr.so.4`，jammy 已无此包**，
+所以不要试图用 SDK 自己的 gcc 编译，除非同时提供该库。
 
 ---
 
@@ -607,28 +631,30 @@ tar czf toolchain.tar.gz toolchain/
 
 ### 7.1 文件职责
 
-| 文件 | 行数（约） | 职责 |
+| 文件 | 行数 | 职责 |
 |---|---|---|
-| `src/main.c` | 2,000+ | 主程序、参数解析、守护循环、Web API 路由 |
-| `src/webui.h` | 900+ | Web 管理界面的 HTML（C 字符串常量） |
-| **`src/webhook.c`** | **701** | **HTTP 请求发送、响应读取与校验（★核心）** |
-| `src/smsdb.c` | 500+ | SQLite 短信库读取与清理 |
-| `src/mail.c` | 400+ | SMTP 邮件推送（支持 SSL/STARTTLS） |
-| `src/config.c` | 400+ | 配置文件解析与保存 |
-| `src/bearssl_transport.c` | 300+ | BearSSL TLS 封装 + TCP 读写 |
-| `src/httpd.c` | 200+ | 内置 HTTP 服务端（提供 Web UI 和 API） |
+| `src/main.c` | 1,969 | 主程序、参数解析、守护循环、Web API 路由 |
+| `src/webui.h` | 216 | Web 管理界面的 HTML（C 字符串常量，单行很长） |
+| **`src/webhook.c`** | **710** | **HTTP 请求发送、响应读取与校验（★核心）** |
+| `src/smsdb.c` | 526 | SQLite 短信库读取与清理 |
+| `src/mail.c` | 412 | SMTP 邮件推送（支持 SSL/STARTTLS） |
+| `src/config.c` | 351 | 配置文件解析与保存 |
+| `src/bearssl_transport.c` | 278 | BearSSL TLS 封装 + TCP 读写 |
+| `src/httpd.c` | 241 | 内置 HTTP 服务端（提供 Web UI 和 API） |
 
 ### 7.2 `webhook.c` 关键函数
 
 | 函数 | 行号 | 作用 |
 |---|---|---|
-| `find_header_end()` | ~425 | 找 `\r\n\r\n`，返回响应头长度 |
+| `find_header_end()` | ~429 | 找 `\r\n\r\n`，返回响应头长度 |
 | **`parse_content_length()`** | **440** | **解析响应头里的 Content-Length** |
 | `json_field_zero()` | 458 | 判断 JSON 某字段是否为 0 |
 | `json_field_equals()` | 479 | 判断 JSON 某字段是否等于指定值 |
 | **`body_reports_ok()`** | **511** | **校验响应体（各平台字段名不同）** |
-| `post_body()` | 541 | 发送 HTTP POST 并读取响应（★改缓冲区在这里） |
-| `sw_send_webhook()` | ~650 | 对外入口，组装各平台请求体 |
+| `post_body()` | 545 | 发送 HTTP POST 并读取响应（★`SW_RESP_BUF` 用在这里） |
+| `sw_webhook_send()` | 661 | 对外入口，组装各平台请求体 |
+
+> 行号会随代码变动漂移，用 `grep -n` 定位函数名比记行号可靠。
 
 ### 7.3 平台字段对照（`body_reports_ok` 实现）
 
@@ -676,35 +702,58 @@ t0_vval=0
 
 ## 八、给后续对话的操作清单
 
-按顺序执行即可：
+**代码与 CI 部分（步骤 1~6）已完成**，见下方勾选状态。步骤 7（部署到设备）需要真机。
 
 ```
-□ 步骤 1：读本文档 + 看 src/webhook.c 第 440-640 行
-           理解现有逻辑（重点是 post_body 函数的读取循环）
+☑ 步骤 1：理解现有逻辑（post_body 的读取循环、find_header_end、
+           parse_content_length、body_reports_ok）
 
-□ 步骤 2：改 src/webhook.c 的缓冲区
-           · L571: malloc(1024) → malloc(8192)
-           · L600: >= 1023 → >= 8191
-           · L602-603: 1023 - response_len → 8191 - response_len
-           （建议用 #define SW_RESP_BUF 8192 统一管理）
+☑ 步骤 2：改 src/webhook.c 的缓冲区
+           · 新增 #define SW_RESP_BUF 8192
+           · malloc(SW_RESP_BUF)
+           · response_len >= SW_RESP_BUF - 1
+           · SW_RESP_BUF - 1 - response_len
+           · 响应头不完整时明确报错，不再拿响应头当响应体
+           三处数字已统一由宏管理，以后只需改 SW_RESP_BUF
 
-□ 步骤 3：改错误信息截断（可选但推荐）
-           · L632: char message[200] → char message[600]
-           · L633: %.110s → %.500s
+☑ 步骤 3：改错误信息截断
+           · message[600]
+           · "响应校验未通过(读到 %zu B, 声明 %ld B): %.400s"
 
-□ 步骤 4：提交修改
-           git add src/webhook.c
-           git commit -m "修复：响应缓冲区从 1024 B 增大到 8192 B"
+☑ 步骤 4：提交修改（本地提交，不推送）
 
-□ 步骤 5：配置 GitHub Actions
-           · 创建 .github/workflows/build.yml（参考 6.3 节）
-           · 上传 toolchain 到 Releases（参考 6.4 节）
-           · push 触发构建
+☑ 步骤 5：配置 GitHub Actions
+           · .github/workflows/build.yml 已创建
+             - host-test  ：编译主机版 + 跑回归测试
+             - arm-build  ：交叉编译 + 校验 ELF 属性 + 上传产物
+             - release    ：打 tag 时发布
+           · 还需人工完成：把 toolchain 打包上传到 Releases
+             （参考 6.4 节；默认地址见 workflow 的 TOOLCHAIN_URL，
+              也可用仓库变量 TOOLCHAIN_URL 覆盖）
 
-□ 步骤 6：下载 Artifacts，验证 ELF 属性（参考 4.5 节）
+☑ 步骤 6：本地已实测验证（Docker + ubuntu:22.04）
+           · 主机版编译成功，回归测试 3/3 通过
+           · 负向对照：修复前的 webhook.c 跑同一测试 → 失败（证明测试有效）
+           · ARM 交叉编译成功：
+             ELF 32-bit LSB executable, ARM, EABI5, statically linked, stripped
+             807,508 B，无 PT_INTERP
 
 □ 步骤 7：部署到设备并验证飞书推送（参考 5.2 / 5.3 节）
+           需要真机 adb 连接，当前会话无设备
 ```
+
+### 8.1 回归测试说明
+
+`scripts/test_response_buffer.sh` 用 mock HTTP 服务复现真实响应特征：
+
+| 用例 | 模拟场景 | 期望 |
+|---|---|---|
+| `ok-1301` | 飞书：1301 B 响应头 + `{"code":0,...}` | 判定成功 |
+| `fail-1301` | 飞书：1301 B 响应头 + `{"code":19001,...}` | 判定失败，日志含完整响应体 |
+| `huge-9000` | 9000 B 响应头（超出 8192 B） | 报「响应头不完整」，不误判 |
+
+第一个用例就是修复前必然失败的那个场景。断言以程序日志为准，因为单目标推送
+失败会进入重试队列，`/api/check` 的 `ok` 字段只表示检查流程本身跑通。
 
 ---
 
@@ -758,7 +807,7 @@ chmod +x $ALICE_TOOLCHAIN/host/usr/bin/*
 
 ### Q5：修好缓冲区后，还需要改校验逻辑吗？
 
-**不需要**。本仓库源码的问题 1~3 已修复，只差问题 4（缓冲区）。
+**不需要**。本仓库源码的问题 1~4 均已修复（问题 4 见 4.0 节）。
 
 修好缓冲区后：
 - 钉钉/企微：`errcode == 0` → 通过
@@ -769,6 +818,14 @@ chmod +x $ALICE_TOOLCHAIN/host/usr/bin/*
 
 ```sh
 sh make.sh host
+sh scripts/test_response_buffer.sh output/smswebhook-host   # 回归测试
+```
+
+回归测试会自带 mock 服务，覆盖飞书那种 1301 B 响应头的真实场景，无需手工搭。
+
+只想手工起服务时：
+
+```sh
 ./output/smswebhook-host -c /tmp/test.conf
 ```
 

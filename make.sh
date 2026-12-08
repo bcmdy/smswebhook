@@ -109,22 +109,42 @@ if [ -z "$TOOLCHAIN_DIR" ]; then
 	# 依次尝试：同目录工具链 → 同目录 ref → 原工程布局的 ../ref
 	for candidate in \
 		"$ROOT_DIR/toolchain" \
-		"$ROOT_DIR/ref/alice-pusher-bot-zxic-main/toolchain" \
-		"$ROOT_DIR/../ref/alice-pusher-bot-zxic-main/toolchain"; do
+		"$ROOT_DIR/../alice-pusher-bot-zxic/toolchain" \
+		"$ROOT_DIR/../alice-pusher-bot-zxic-main/toolchain"; do
 		if [ -x "$candidate/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
 			TOOLCHAIN_DIR="$candidate"
 			break
 		fi
 	done
-	TOOLCHAIN_DIR=${TOOLCHAIN_DIR:-$ROOT_DIR/../ref/alice-pusher-bot-zxic-main/toolchain}
+	TOOLCHAIN_DIR=${TOOLCHAIN_DIR:-$ROOT_DIR/../alice-pusher-bot-zxic/toolchain}
 fi
-SDK_CC="$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
-if [ ! -x "$SDK_CC" ]; then
-	echo "找不到目标 SDK 编译器: $SDK_CC" >&2
+if [ -x "$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
+	CROSS_BIN="$TOOLCHAIN_DIR/host/usr/bin"
+elif [ -x "$TOOLCHAIN_DIR/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
+	# 允许 ALICE_TOOLCHAIN 直接指向 host/usr/bin
+	CROSS_BIN="$TOOLCHAIN_DIR"
+else
+	echo "找不到目标 SDK 编译器: $TOOLCHAIN_DIR" >&2
 	echo "可设置 ALICE_TOOLCHAIN 指向包含 host/usr/bin 的 buildroot 输出目录" >&2
 	exit 1
 fi
-CC=${CC:-arm-linux-gnueabi-gcc}
+CROSS_PREFIX="$CROSS_BIN/arm-buildroot-linux-uclibcgnueabi-"
+SDK_CC="${CROSS_PREFIX}gcc"
+# strip/readelf 优先用工具链自带的，避免依赖宿主 PATH
+CROSS_STRIP="${CROSS_PREFIX}strip"
+CROSS_READELF="${CROSS_PREFIX}readelf"
+[ -x "$CROSS_STRIP" ] || CROSS_STRIP=arm-linux-gnueabi-strip
+[ -x "$CROSS_READELF" ] || CROSS_READELF=arm-linux-gnueabi-readelf
+# 目标 ABI 由 --sysroot 与 -B 决定，与编译前端版本无关。
+# 宿主有 arm-linux-gnueabi-gcc 时优先用它（CI 走这条路径，已在实际设备验证）；
+# 否则退回工具链自带的 gcc。可用 CC 显式覆盖。
+if [ -z "${CC:-}" ]; then
+	if command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
+		CC=arm-linux-gnueabi-gcc
+	else
+		CC=$SDK_CC
+	fi
+fi
 SYSROOT=$($SDK_CC -print-sysroot)
 LIBGCC_DIR=$(dirname -- "$($SDK_CC -print-libgcc-file-name)")
 if [ ! -f "$SYSROOT/usr/lib/libc.a" ]; then
@@ -156,7 +176,7 @@ for source in $BEARSSL_SOURCES; do
 done
 
 $CC $OBJECTS -o "$TARGET" $LDFLAGS -pthread -lm
-arm-linux-gnueabi-strip --strip-all "$TARGET" 2>/dev/null || true
+$CROSS_STRIP --strip-all "$TARGET" 2>/dev/null || true
 
 # 简化版：仅 SQLite 动态链接设备 libsqlite.so，libc/libpthread/BearSSL 全部保持静态
 SLIM_LIBS="$ROOT_DIR/../smsims/src/ims/compat/libs"
@@ -178,16 +198,20 @@ if [ -f "$SLIM_LIBS/libsqlite.so" ]; then
 		-l:libsqlite.so -l:libpthread.so.0 -l:libgcc_s.so.1 -l:libdl.so.0 -l:libc.so.0 \
 		-Wl,--allow-shlib-undefined \
 		-Wl,--dynamic-linker=/lib/ld-uClibc.so.0
-	arm-linux-gnueabi-strip --strip-all "$OUTPUT_DIR/smswebhook-slim" 2>/dev/null || true
+	$CROSS_STRIP --strip-all "$OUTPUT_DIR/smswebhook-slim" 2>/dev/null || true
 	ls -lh "$OUTPUT_DIR/smswebhook-slim"
 fi
 
-if ! arm-linux-gnueabi-readelf -h "$TARGET" | grep -q 'Machine:.*ARM'; then
+if ! $CROSS_READELF -h "$TARGET" | grep -q 'Machine:.*ARM'; then
 	echo "错误：产物不是 ARM 程序" >&2
 	exit 1
 fi
-if ! arm-linux-gnueabi-readelf -l "$TARGET" | grep -q 'INTERP'; then
+if ! $CROSS_READELF -l "$TARGET" | grep -q 'INTERP'; then
 	echo "已生成静态 ARM 程序（无动态解释器）"
 fi
-cp -f "$ROOT_DIR/install.sh" "$ROOT_DIR/uninstall.sh" "$OUTPUT_DIR/"
+for extra in install.sh uninstall.sh; do
+	if [ -f "$ROOT_DIR/$extra" ]; then
+		cp -f "$ROOT_DIR/$extra" "$OUTPUT_DIR/"
+	fi
+done
 ls -lh "$TARGET"

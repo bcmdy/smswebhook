@@ -1,0 +1,187 @@
+name: 构建 smswebhook
+
+# 目标设备是 ARM32 / uClibc，必须用 Buildroot 交叉工具链，不能使用 apt 的 glibc 版交叉编译器。
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # 工具链在 Release 里以单个 tar.gz 提供，由 workflow 下载并解压。
+  TOOLCHAIN_URL: ${{ vars.TOOLCHAIN_URL || 'https://github.com/bcmdy/smswebhook/releases/download/toolchain-v1/toolchain.tar.gz' }}
+
+jobs:
+  # ------------------------------------------------------------ 宿主机回归测试 --
+  host-test:
+    name: 宿主机构建与回归测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3 curl file
+
+      - name: 环境自检
+        run: |
+          set -eux
+          cc --version
+          python3 --version
+
+      - name: 编译主机测试版
+        run: |
+          set -euxo pipefail
+          sh make.sh host 2>&1 | tee host-build.log
+
+      - name: 响应缓冲区回归测试
+        run: |
+          set -euxo pipefail
+          # 覆盖问题 4：1301 B 响应头（飞书真实特征）必须能正确解析响应体。
+          chmod +x scripts/test_response_buffer.sh
+          sh scripts/test_response_buffer.sh output/smswebhook-host 2>&1 | tee regression.log
+
+      - name: 失败时输出日志
+        if: failure()
+        run: |
+          echo "===== host-build.log ====="
+          cat host-build.log 2>/dev/null || echo "(空)"
+          echo "===== regression.log ====="
+          cat regression.log 2>/dev/null || echo "(空)"
+
+      - name: 上传测试产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-test-logs
+          path: |
+            host-build.log
+            regression.log
+          if-no-files-found: warn
+
+  # -------------------------------------------------------- ARM/uClibc 交叉编译 --
+  arm-build:
+    name: ARM/uClibc 交叉编译
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3 curl file tar gzip
+
+      - name: 下载并解压工具链
+        run: |
+          set -euxo pipefail
+          mkdir -p toolchain
+          curl -fL --retry 3 --retry-delay 2 -o toolchain.tar.gz "$TOOLCHAIN_URL"
+          tar xzf toolchain.tar.gz -C toolchain --strip-components=0
+          # Windows 打包会丢执行位，统一补回。
+          find toolchain -type d -name bin -exec sh -c 'chmod -R +x "$1"/*' _ {} \;
+          chmod -R +x toolchain/host/usr/bin 2>/dev/null || true
+
+      - name: 校验工具链
+        run: |
+          set -euxo pipefail
+          TC="$PWD/toolchain"
+          test -x "$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
+          "$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" --version | head -1
+          SYSROOT=$("$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" -print-sysroot)
+          echo "sysroot: $SYSROOT"
+          test -f "$SYSROOT/usr/lib/libc.a"
+
+      - name: 交叉编译
+        run: |
+          set -euxo pipefail
+          # 删掉可能存在的旧产物：否则构建中途失败时校验会拿旧文件蒙混过关。
+          rm -rf .build output
+          export ALICE_TOOLCHAIN="$PWD/toolchain"
+          sh make.sh arm 2>&1 | tee cross-build.log
+
+      - name: 校验 ELF 属性
+        run: |
+          set -euxo pipefail
+          TC="$PWD/toolchain/host/usr/bin"
+          test -f output/smswebhook
+          file output/smswebhook
+          "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -h output/smswebhook \
+            | grep -E 'Class|Data|Machine|Type'
+          "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -h output/smswebhook \
+            | grep -q 'Machine:.*ARM'
+          # 设备是静态链接、无解释器
+          if "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -l output/smswebhook | grep -q INTERP; then
+            echo "::error::产物包含 PT_INTERP，不是静态链接"
+            exit 1
+          fi
+          SIZE=$(stat -c%s output/smswebhook)
+          echo "产物大小: $SIZE 字节"
+          # 未编入 sqlite3 的产物会异常小，明显偏离正常范围时直接失败
+          if [ "$SIZE" -lt 300000 ]; then
+            echo "::error::产物仅 $SIZE 字节，疑似未编入 sqlite3"
+            exit 1
+          fi
+          sha256sum output/smswebhook | tee output/sha256.txt
+
+      - name: 失败时输出构建日志
+        if: failure()
+        run: |
+          echo "===== cross-build.log ====="
+          cat cross-build.log 2>/dev/null || echo "(空)"
+          tail -n 100 cross-build.log 2>/dev/null || true
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: smswebhook-arm
+          path: |
+            output/smswebhook
+            output/sha256.txt
+            cross-build.log
+          if-no-files-found: error
+
+  # 发布：仅在打 tag 时把产物挂到 Release
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [arm-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: smswebhook-arm
+          path: dist
+
+      - name: 重命名产物
+        run: |
+          set -eux
+          ls -l dist
+          cp dist/smswebhook "dist/smswebhook-${{ github.ref_name }}"
+          sha256sum "dist/smswebhook-${{ github.ref_name }}" >> dist/sha256.txt
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/smswebhook-${{ github.ref_name }}
+            dist/sha256.txt

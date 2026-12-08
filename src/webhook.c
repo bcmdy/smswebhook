@@ -15,6 +15,10 @@
 #include "bearssl_transport.h"
 #include "config.h"
 
+/* HTTP 响应缓冲区大小。飞书响应头经火山 CDN 会超过 1.3 KB，
+   原来的 1024 B 会导致读不到 \r\n\r\n，从而把响应头当响应体校验。*/
+#define SW_RESP_BUF 8192
+
 typedef struct {
     char host[256];
     char port[8];
@@ -548,6 +552,7 @@ static int post_body(const sw_url_t *url, const char *ctype,
     const char *request_path = url->path;
     size_t request_cap;
     size_t response_len = 0;
+    char message[600];
     int header_end = -1;
     long body_len = -1;
     int request_len;
@@ -568,7 +573,7 @@ static int post_body(const sw_url_t *url, const char *ctype,
     request_cap = strlen(payload) + strlen(url->host) + strlen(url->port) +
                   strlen(request_path) + strlen(ctype) + 512;
     request = (char *)malloc(request_cap);
-    response = (char *)malloc(1024);
+    response = (char *)malloc(SW_RESP_BUF);
     if (!request || !response) {
         set_error(err, errsz, "内存不足");
         goto cleanup;
@@ -597,10 +602,10 @@ static int post_body(const sw_url_t *url, const char *ctype,
     }
 
     for (;;) {
-        if (response_len >= 1023)
+        if (response_len >= SW_RESP_BUF - 1)
             break;
         ret = alice_transport_read(&transport, response + response_len,
-                                   1023 - response_len);
+                                   SW_RESP_BUF - 1 - response_len);
         if (ret <= 0)
             break;
         response_len += (size_t)ret;
@@ -620,18 +625,23 @@ static int post_body(const sw_url_t *url, const char *ctype,
     response[response_len] = 0;
     status = parse_http_status((const unsigned char *)response, response_len);
     if (status < 200 || status > 299) {
-        char message[160];
         snprintf(message, sizeof(message), "HTTP 状态异常(%d)", status);
         set_error(err, errsz, message);
         goto cleanup;
     }
-    if (header_end < 0)
-        header_end = 0;
+    if (header_end < 0) {
+        /* 缓冲区仍装不下完整响应头：明确报告，避免拿响应头冒充响应体。 */
+        snprintf(message, sizeof(message),
+                 "响应头不完整(已读 %zu B, 缓冲区 %d B)",
+                 response_len, SW_RESP_BUF);
+        set_error(err, errsz, message);
+        goto cleanup;
+    }
     if (!body_reports_ok(platform, response + header_end, verify_key,
                          verify_value)) {
-        char message[200];
-        snprintf(message, sizeof(message), "响应校验未通过: %.110s",
-                 response + header_end);
+        snprintf(message, sizeof(message),
+                 "响应校验未通过(读到 %zu B, 声明 %ld B): %.400s",
+                 response_len, body_len, response + header_end);
         set_error(err, errsz, message);
         goto cleanup;
     }
