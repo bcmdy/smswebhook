@@ -1,0 +1,15 @@
+# 二进制与第三方源码：禁止换行转换
+*.bin  binary
+*.so   binary
+*.exe  binary
+
+third_party/**  -text
+toolchain/**    -text
+
+# C 源码与脚本
+*.c    text eol=lf
+*.h    text eol=lf
+*.sh   text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf

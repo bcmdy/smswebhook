@@ -1,0 +1,18 @@
+# 构建产物
+.build/
+output/
+*.o
+*.a
+*.tmp
+
+# 工具链（不入库，通过 Release 或本地提供）
+toolchain/
+toolchain.tar.gz
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*~
+*.swp
