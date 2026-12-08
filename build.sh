@@ -149,14 +149,29 @@ prepare_toolchain() {
 	rm -rf "$TC_DIR"
 	mkdir -p "$TC_DIR"
 	tar xzf "$TARBALL" -C "$TC_DIR"
-	# Windows 打包/检出会丢失执行位，统一补回
-	find "$TC_DIR" -type f \( -name '*-gcc' -o -name '*.sh' \) -exec chmod +x {} \; 2>/dev/null || true
+	# Windows 打包/检出会丢失执行位，统一补回。
+	# 注意要把 toolchain-wrapper 与 *.br_real 也覆盖到：新版 Buildroot 的
+	# <prefix>-gcc 是个壳，真正执行的是这两个，缺执行位会报 Permission denied。
+	find "$TC_DIR" -type f \( -name '*-gcc' -o -name '*-gcc.br_real' \
+		-o -name 'toolchain-wrapper' -o -name '*.br_real' -o -name '*.sh' \) \
+		-exec chmod +x {} \; 2>/dev/null || true
 	chmod -R +x "$TC_DIR/toolchain/host/usr/bin" 2>/dev/null || true
 
 	if [ ! -x "$TC_DIR/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" ]; then
 		echo "解压后找不到 gcc driver：$TC_DIR/toolchain/host/usr/bin/" >&2
 		find "$TC_DIR" -maxdepth 4 -type d | head -20 >&2
 		exit 1
+	fi
+	# 若是 wrapper 机制，确认 .br_real 与 toolchain-wrapper 都在
+	GCC_BIN="$TC_DIR/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
+	if [ -f "$TC_DIR/toolchain/host/usr/bin/toolchain-wrapper" ]; then
+		if [ ! -e "$TC_DIR/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc.br_real" ]; then
+			echo "工具链不完整：有 toolchain-wrapper 但缺少 gcc.br_real" >&2
+			echo "该包可能由旧版打包脚本生成，请用 --from-source 重新生成：" >&2
+			echo "  sh build.sh --from-source" >&2
+			exit 1
+		fi
+		echo "已确认 wrapper 机制所需文件齐全（toolchain-wrapper + gcc.br_real）"
 	fi
 	echo "工具链就绪: $TC_DIR/toolchain"
 }

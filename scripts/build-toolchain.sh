@@ -233,7 +233,40 @@ mkdir -p "$STAGE/host/usr/bin"
 mkdir -p "$STAGE/host/usr/lib/gcc/$TUPLE"
 mkdir -p "$STAGE/host/usr/$TUPLE"
 
+# 注意：新版 Buildroot（GCC 14 起）的 <prefix>-gcc 不是真实二进制，
+# 而是一个 wrapper 机制：
+#   host/bin/<prefix>-gcc        → 壳，转发给 toolchain-wrapper
+#   host/bin/toolchain-wrapper   → 真正做参数处理与 sysroot 注入
+#   host/bin/<prefix>-gcc.br_real→ 真正的 gcc 可执行文件
+# 编译时 Buildroot 用 -DBR_CROSS_PATH_SUFFIX='".br_real"' 固化此后缀。
+# 只复制 <prefix>-gcc 会导致运行时报
+#   "arm-buildroot-linux-uclibcgnueabi-gcc.br_real: No such file or directory"
+# 因此必须把这一组文件一起带走。
+GCC_WRAPPER_OK=0
+if [ -f "$HOST_DIR/bin/toolchain-wrapper" ]; then
+	GCC_WRAPPER_OK=1
+	echo "  检测到工具链使用 wrapper 机制，连同 .br_real 一起打包"
+fi
+
 cp -f "$TC_CC" "$STAGE/host/usr/bin/"
+if [ "$GCC_WRAPPER_OK" = "1" ]; then
+	cp -f "$HOST_DIR/bin/toolchain-wrapper" "$STAGE/host/usr/bin/"
+	for f in "$HOST_DIR/bin/$TUPLE"-*.br_real; do
+		if [ -e "$f" ]; then
+			cp -f "$f" "$STAGE/host/usr/bin/"
+		fi
+	done
+	# 除 gcc 外，实际编译还需要 cc/cpp/ld/as/ar/strip/readelf/objdump 等。
+	# 这些都是 host/bin 下的同名工具（部分是指向 gcc 的软链）。
+	for tool in cc cpp ld as ar ranlib strip readelf objdump nm objcopy; do
+		if [ -e "$HOST_DIR/bin/$TUPLE-$tool" ]; then
+			cp -a "$HOST_DIR/bin/$TUPLE-$tool" "$STAGE/host/usr/bin/"
+		fi
+		if [ -e "$HOST_DIR/bin/$TUPLE-$tool.br_real" ]; then
+			cp -a "$HOST_DIR/bin/$TUPLE-$tool.br_real" "$STAGE/host/usr/bin/"
+		fi
+	done
+fi
 
 LIBGCC_DIR=$(dirname -- "$("$TC_CC" -print-libgcc-file-name)")
 LIBGCC_VER=$(basename "$LIBGCC_DIR")
