@@ -39,23 +39,59 @@ fi
 mkdir -p "$WORK"
 
 # ------------------------------------------------------------- 取源码 --
+# 依次尝试多个来源，每个都带超时，避免某站点慢导致无限期挂住。
+fetch_buildroot() {
+	# 方式 1：官方 tarball
+	if command -v curl >/dev/null 2>&1; then
+		echo "  尝试 buildroot.org tarball..."
+		if curl -fL --connect-timeout 20 --max-time 900 --retry 2 --retry-delay 3 \
+			-o "$WORK/br.tar.gz" \
+			"https://buildroot.org/downloads/buildroot-$BR_VERSION.tar.gz"; then
+			return 0
+		fi
+		echo "  尝试 GitHub 归档 tarball..."
+		if curl -fL --connect-timeout 20 --max-time 900 --retry 2 --retry-delay 3 \
+			-o "$WORK/br.tar.gz" \
+			"https://github.com/buildroot/buildroot/archive/refs/tags/$BR_VERSION.tar.gz"; then
+			return 0
+		fi
+	else
+		echo "  尝试 buildroot.org tarball..."
+		if wget -T 30 -t 2 -O "$WORK/br.tar.gz" \
+			"https://buildroot.org/downloads/buildroot-$BR_VERSION.tar.gz"; then
+			return 0
+		fi
+		echo "  尝试 GitHub 归档 tarball..."
+		if wget -T 30 -t 2 -O "$WORK/br.tar.gz" \
+			"https://github.com/buildroot/buildroot/archive/refs/tags/$BR_VERSION.tar.gz"; then
+			return 0
+		fi
+	fi
+
+	# 方式 2：git clone（tarball 都失败时兜底；只取需要的 tag，节省带宽）
+	if command -v git >/dev/null 2>&1; then
+		echo "  tarball 均失败，尝试 git clone（--depth 1）..."
+		rm -rf "$WORK/br-git"
+		if git clone --depth 1 --branch "$BR_VERSION" \
+			https://github.com/buildroot/buildroot.git "$WORK/br-git"; then
+			mv "$WORK/br-git" "$SRC"
+			return 0
+		fi
+	fi
+	return 1
+}
+
 if [ ! -d "$SRC" ]; then
 	echo "== 下载 Buildroot $BR_VERSION =="
-	URL="https://buildroot.org/downloads/buildroot-$BR_VERSION.tar.gz"
-	# 优先 buildroot.org，失败再走 GitHub 归档
-	if command -v curl >/dev/null 2>&1; then
-		curl -fL --retry 3 --retry-delay 3 -o "$WORK/br.tar.gz" "$URL" || \
-		curl -fL --retry 3 -o "$WORK/br.tar.gz" \
-			"https://github.com/buildroot/buildroot/archive/refs/tags/$BR_VERSION.tar.gz"
-	else
-		wget -O "$WORK/br.tar.gz" "$URL" || \
-		wget -O "$WORK/br.tar.gz" \
-			"https://github.com/buildroot/buildroot/archive/refs/tags/$BR_VERSION.tar.gz"
+	if ! fetch_buildroot; then
+		echo "所有下载方式均失败（buildroot.org / GitHub tarball / git clone）" >&2
+		exit 1
 	fi
-	echo "解压..."
-	pipeless_tar() { tar xzf "$WORK/br.tar.gz" -C "$WORK"; }
-	pipeless_tar
-	# buildroot.org 的包解压为 buildroot-<ver>；GitHub 归档为 buildroot-<ver>
+	# git 方式已直接得到 $SRC，tarball 方式需要解压
+	if [ ! -d "$SRC" ]; then
+		echo "解压..."
+		tar xzf "$WORK/br.tar.gz" -C "$WORK"
+	fi
 	if [ ! -d "$SRC" ]; then
 		echo "解压后找不到 $SRC，实际内容：" >&2
 		ls -1 "$WORK" >&2
@@ -91,7 +127,31 @@ fi
 
 # ------------------------------------------------------------- 编译 --
 echo "== 编译工具链（首次通常 40~90 分钟）=="
-make toolchain
+# Buildroot 失败时会把原因写进 output/build/<pkg>/ 下的日志，
+# 这里捕获失败并把最有用的信息打出来，避免只能靠翻 artifact 猜。
+if ! make toolchain; then
+	echo "" >&2
+	echo "==================== Buildroot 编译失败 ====================" >&2
+	echo "-- 失败的包（若有）--" >&2
+	for d in "$SRC"/output/build/*/; do
+		[ -d "$d" ] || continue
+		pkg=$(basename "$d")
+		# Buildroot 用 .stamp_* 记录阶段，缺 .stamp_target_installed 说明未完成
+		if [ ! -f "$d/.stamp_target_installed" ]; then
+			echo "  未完成: $pkg" >&2
+			# 打印该包目录下的日志尾部
+			for f in "$d"/*.log; do
+				[ -f "$f" ] || continue
+				echo "  ---- $(basename "$f") 尾部 ----" >&2
+				tail -n 40 "$f" >&2 || true
+			done
+		fi
+	done
+	echo "-- defconfig 关键项 --" >&2
+	grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)|BR2_GCC_VERSION|BR2_BINUTILS_VERSION' .config >&2 || true
+	echo "===========================================================" >&2
+	exit 1
+fi
 
 # ------------------------------------------------------------- 校验 ABI --
 HOST_DIR="$SRC/output/host"
@@ -104,9 +164,15 @@ fi
 echo "== 用新工具链试编一个程序，确认 ABI =="
 TMPD=$(mktemp -d)
 TMP_TAR=""
+# 注意：EXIT trap 的返回值会覆盖脚本退出码。最后一条命令若是
+# `[ -n "$X" ] && cmd` 这种，X 为空时返回 1，会让整个脚本"假失败"
+# （工具链已成功编译却报退出码 1）。因此必须显式 return 0。
 cleanup_tmp() {
 	rm -rf "$TMPD"
-	[ -n "$TMP_TAR" ] && rm -f "$TMP_TAR"
+	if [ -n "$TMP_TAR" ]; then
+		rm -f "$TMP_TAR"
+	fi
+	return 0
 }
 trap cleanup_tmp EXIT
 
@@ -175,8 +241,11 @@ echo "  源 libgcc: $LIBGCC_DIR (ver=$LIBGCC_VER)"
 mkdir -p "$STAGE/host/usr/lib/gcc/$TUPLE/$LIBGCC_VER"
 cp -f "$LIBGCC_DIR/libgcc.a" "$STAGE/host/usr/lib/gcc/$TUPLE/$LIBGCC_VER/"
 for f in crtbegin.o crtbeginS.o crtbeginT.o crtend.o crtendS.o libgcov.a; do
-	[ -f "$LIBGCC_DIR/$f" ] && \
+	# 用 if 而不是 `[ -f x ] && cp`：后者在文件不存在时返回 1，
+	# 作为循环体最后一条命令会被 set -e 判为失败。
+	if [ -f "$LIBGCC_DIR/$f" ]; then
 		cp -f "$LIBGCC_DIR/$f" "$STAGE/host/usr/lib/gcc/$TUPLE/$LIBGCC_VER/"
+	fi
 done
 
 echo "  复制 sysroot（只取 lib / usr/lib / usr/include）..."
