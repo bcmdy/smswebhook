@@ -148,10 +148,15 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
         uses: actions/cache@v4
         with:
-          # 工具链编译很慢，源码下载与已编目标文件可缓存，显著缩短重建时间
+          # 工具链编译很慢，源码下载与已编目标文件可缓存，显著缩短重建时间。
+          # 注意：不要把源码树本身的路径放进缓存。actions/cache 恢复时会
+          # 连带创建父目录，曾导致 .buildroot/buildroot-<ver>/ 变成只有
+          # output/ 的空壳目录，脚本误判为"已有源码"而跳过下载，
+          # make 报 "No rule to make target 'olddefconfig'"。
+          # 因此 output/ 缓存到独立目录，由脚本在编译前软链/复制回去。
           path: |
-            .buildroot/dl
-            .buildroot/buildroot-${{ env.BUILDROOT_VERSION }}/output
+            .buildroot-cache/dl
+            .buildroot-cache/output
           key: buildroot-tc-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
           restore-keys: |
             buildroot-tc-${{ env.BUILDROOT_VERSION }}-
@@ -161,11 +166,35 @@ jobs:
         run: |
           set -euxo pipefail
           chmod +x scripts/build-toolchain.sh
+          # 把缓存的下载/输出目录接到 Buildroot 期望的位置。
+          # dl 是源码包缓存；output 是上次编译产物（含各包 .stamp_*），
+          # 有它才能跳过已编译的包。
+          mkdir -p .buildroot
+          if [ -d .buildroot-cache/dl ]; then
+            rm -rf .buildroot/dl
+            ln -s "$PWD/.buildroot-cache/dl" .buildroot/dl
+          fi
           # 脚本内部会强制校验产物 ABI 必须是 soft-float，不符直接失败
           sh scripts/build-toolchain.sh "$BUILDROOT_VERSION" "$PWD/toolchain.tar.gz" \
             2>&1 | tee toolchain-build.log
           ls -lh toolchain.tar.gz
           tar tzf toolchain.tar.gz >/dev/null
+
+      - name: 保存 Buildroot 输出缓存
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
+        run: |
+          set -eux
+          # 编译完成后把 output/ 与 dl/ 收进缓存目录，供下次 actions/cache 保存
+          mkdir -p .buildroot-cache
+          BR_DIR=".buildroot/buildroot-$BUILDROOT_VERSION"
+          if [ -d "$BR_DIR/output" ]; then
+            rsync -a --delete "$BR_DIR/output/" .buildroot-cache/output/ || \
+              cp -a "$BR_DIR/output/." .buildroot-cache/output/
+          fi
+          if [ -d .buildroot/dl ]; then
+            rsync -a .buildroot/dl/ .buildroot-cache/dl/ || true
+          fi
+          du -sh .buildroot-cache 2>/dev/null || true
 
       # ---- 两条路径汇合：统一做完整性校验并记录指纹 ----
       - name: 确认最终工具链包并记录指纹

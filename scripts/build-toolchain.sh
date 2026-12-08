@@ -81,7 +81,22 @@ fetch_buildroot() {
 	return 1
 }
 
-if [ ! -d "$SRC" ]; then
+# 判断源码树是否可用：必须有 Makefile。
+# 不能只看目录是否存在——actions/cache 恢复 output/ 路径时会顺带创建出
+# buildroot-<ver>/ 这个父目录，但里面只有 output/，没有源码，
+# 于是 make 会报 "No rule to make target 'olddefconfig'"。
+src_ready() {
+	[ -f "$SRC/Makefile" ] && [ -d "$SRC/package" ]
+}
+
+if src_ready; then
+	echo "== 复用已有源码 $SRC =="
+else
+	# 目录存在但不完整（多为缓存留下的空壳），先清掉再下载
+	if [ -e "$SRC" ]; then
+		echo "== 已有的 $SRC 不完整（无 Makefile），清理后重新下载 =="
+		rm -rf "$SRC"
+	fi
 	echo "== 下载 Buildroot $BR_VERSION =="
 	if ! fetch_buildroot; then
 		echo "所有下载方式均失败（buildroot.org / GitHub tarball / git clone）" >&2
@@ -92,13 +107,28 @@ if [ ! -d "$SRC" ]; then
 		echo "解压..."
 		tar xzf "$WORK/br.tar.gz" -C "$WORK"
 	fi
-	if [ ! -d "$SRC" ]; then
-		echo "解压后找不到 $SRC，实际内容：" >&2
+	if ! src_ready; then
+		echo "解压后 $SRC 仍不完整（缺 Makefile），实际内容：" >&2
 		ls -1 "$WORK" >&2
+		ls -1 "$SRC" 2>/dev/null >&2 || true
 		exit 1
 	fi
-else
-	echo "== 复用已有源码 $SRC =="
+fi
+
+# ------------------------------------------------------------- 复用缓存 --
+# 从 CI 缓存恢复 output/ 能省掉重新编译 GCC/binutils/uClibc-ng 的时间。
+# 约定：缓存放在 $WORK/../.buildroot-cache/output（由 workflow 准备），
+# 这里把它接回 Buildroot 期望的 $SRC/output。
+CACHE_OUT="${BR_CACHE_OUT:-$ROOT/.buildroot-cache/output}"
+if [ -d "$CACHE_OUT" ] && [ ! -d "$SRC/output" ]; then
+	echo "== 从缓存恢复 Buildroot output/ =="
+	mkdir -p "$SRC/output"
+	if command -v rsync >/dev/null 2>&1; then
+		rsync -a "$CACHE_OUT/" "$SRC/output/"
+	else
+		cp -a "$CACHE_OUT/." "$SRC/output/"
+	fi
+	echo "  已恢复: $(du -sh "$SRC/output" 2>/dev/null | cut -f1)"
 fi
 
 # ------------------------------------------------------------- 配置 --
