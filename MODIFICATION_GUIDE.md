@@ -1,0 +1,825 @@
+# smswebhook 修复与编译指南
+
+> 本文档面向后续开发者：说明**要改什么、为什么改、怎么编译、怎么验证**。
+> 读完本文 + 仓库源码，即可独立完成修改与编译，无需其他上下文。
+
+---
+
+## 一、项目背景
+
+### 1.1 这是什么
+
+`smswebhook` 是一个运行在中兴 F32 Pro / U10L / U15 等 ARM32 设备上的短信转发服务：
+
+```
+设备 SQLite 短信库 (/mnt/userdata/etc_rw/sms.db)
+        ↓ 轮询（默认 10 秒）
+   读取新短信
+        ↓
+推送到 4 个可配目标：
+   · 钉钉（dingtalk）
+   · 企业微信（wecom）
+   · 飞书（feishu）
+   · 自定义 Webhook（custom）
+   · 邮件（SMTP）
+```
+
+### 1.2 运行环境
+
+| 项目 | 值 |
+|---|---|
+| CPU | ARMv7 (armv7l) |
+| 内核 | Linux 3.4.110-rt140 |
+| libc | **uClibc 0.9.33.2** |
+| 链接方式 | **静态链接**（无解释器、无动态依赖） |
+| 设备安装路径 | `/mnt/userdata/smswebhook/` 或 `/mnt/userdata/smsims/` |
+| 配置文件 | `/mnt/userdata/etc_rw/smswebhook.conf` |
+| 默认端口 | **32095**（程序内置默认值） |
+| 默认配置路径 | `/mnt/userdata/etc_rw/smswebhook.conf` |
+
+### 1.3 源码与二进制的对应关系
+
+本仓库是**源码**。目标设备上运行的是**旧版二进制**（795,208 B，已 strip）。
+
+```
+旧版二进制（设备上跑的）      795,208 B  md5=03432a673c1d6881f386621e646b2a33
+新版二进制（kit 里编译好的）  860,744 B  md5=b8276d2b2620762e...
+```
+
+**新版二进制已修复下面第二节的问题 1~3，但问题 4（缓冲区）仍存在**，需要在本仓库改源码后重新编译。
+
+---
+
+## 二、需要修复的问题
+
+### 问题 1：响应只 recv 一次（旧版）→ ✅ 本仓库源码已修
+
+**旧版行为**：`send_http_webhook()` 只调用一次 `recv()`，不检查是否读完整。
+
+**后果**：当响应头和响应体分属不同 TCP 段时，只读到响应头，响应体里的 JSON 拿不到。
+
+**本仓库源码的修复**（`src/webhook.c` 第 599-615 行）：
+
+```c
+for (;;) {
+    if (response_len >= 1023) break;
+    ret = alice_transport_read(&transport, response + response_len,
+                               1023 - response_len);
+    if (ret <= 0) break;
+    response_len += (size_t)ret;
+    if (header_end < 0) {
+        header_end = find_header_end(response, response_len);
+        if (header_end > 0)
+            body_len = parse_content_length(response, (size_t)header_end);
+    }
+    if (header_end > 0 && body_len >= 0 &&
+        response_len >= (size_t)header_end + (size_t)body_len)
+        break;          /* 读满头 + 体才停 */
+}
+```
+
+配套新增 `parse_content_length()`（第 440-455 行）。
+
+**状态：已修复，无需再改。**
+
+---
+
+### 问题 2：飞书字段名不匹配（旧版）→ ✅ 本仓库源码已修
+
+**旧版行为**：自动识别字段只有 `errcode` 和 `StatusCode`。
+
+| 平台 | 响应体 | 旧版是否认得 |
+|---|---|---|
+| 钉钉 | `{"errcode":0,"errmsg":"ok"}` | ✅ 认 `errcode` |
+| 企业微信 | `{"errcode":0,"errmsg":"ok"}` | ✅ 认 `errcode` |
+| **飞书** | `{"code":0,"data":{},"msg":"success"}` | ❌ **不认 `code`** |
+
+**本仓库源码的修复**（`src/webhook.c` 第 522-527 行）：
+
+```c
+if (strcmp(platform, "feishu") == 0) {
+    r = json_field_zero(body, "code");          /* ★ 新增 */
+    if (r < 0)
+        r = json_field_zero(body, "StatusCode");
+    return r == 1;
+}
+```
+
+**状态：已修复。**
+
+---
+
+### 问题 3：`vkey` 配置不生效（旧版）→ ✅ 本仓库源码已修
+
+**旧版行为**：UI 有「校验参数」输入框（`t0_vkey`，placeholder=`code`），配置也能保存，但校验代码疑似没有真正使用它。
+
+**本仓库源码的修复**（`src/webhook.c` 第 528-537 行）：
+
+```c
+if (strcmp(platform, "custom") == 0 && verify_key) {
+    val = verify_value && verify_value[0] ? verify_value : "0";
+    if (verify_key[0])
+        return json_field_equals(body, verify_key, val) == 1;  /* ★ 生效 */
+    /* 开启校验但留空时默认 code = 0；响应里没有 code 时兼容 errcode */
+    r = json_field_equals(body, "code", val);
+    if (r < 0)
+        r = json_field_equals(body, "errcode", val);
+    return r == 1;
+}
+```
+
+**状态：已修复。**
+
+---
+
+### 问题 4：响应缓冲区只有 1024 B → ❌ **仍未修复，本次要改**
+
+#### 4.1 问题定位
+
+`src/webhook.c`：
+
+| 行号 | 代码 | 问题 |
+|---|---|---|
+| 571 | `response = (char *)malloc(1024);` | 只分配 1024 字节 |
+| 600 | `if (response_len >= 1023)` | 读取上限 1023 |
+| 602-603 | `alice_transport_read(..., 1023 - response_len)` | 每次最多读到 1023 |
+
+#### 4.2 实测证据（2026-12-08，5 次完全一致）
+
+对飞书和钉钉的真实响应做了测量：
+
+| 平台 | 响应头 | 响应体 | 合计 | 是否 > 1023 |
+|---|---|---|---|---|
+| 钉钉 | 224 B | 48 B | **272 B** | ❌ 能装下 |
+| **飞书** | **1,301 B** | 85 B | **1,386 B** | ✅ **超了 363 B** |
+
+**飞书响应头为什么这么大？**
+
+飞书走火山引擎 CDN（`Server: volc-dcdn`），响应头带 14 个追踪字段：
+
+```
+x-tt-logid            ~90 B
+x-lgw-dst-svc         ~250 B   ← 单个字段就超 200 字节
+x-tt-trace-host       ~230 B   ← 同上
+x-request-id / request-id
+x-tt-trace-id
+x-dsa-trace-id
+x-timestamp / x-request-ip / via / tt_stable / server-timing
+x-lgw-arrived / x-dsa-origin-status
+```
+
+#### 4.3 失败的执行路径（飞书）
+
+```
+L599  for(;;) 开始读
+L600  response_len 增长到 1023 → break（缓冲区满）
+L607  find_header_end(response, 1023)
+      但响应头就有 1301 B → 1023 B 里找不到 "\r\n\r\n"
+      → header_end 保持 -1
+L628  if (header_end < 0) header_end = 0;
+L630  body_reports_ok(platform, response + 0, ...)
+      → body 指向缓冲区开头（全是响应头，没有 JSON 体）
+L523  json_field_zero(body, "code") → 找不到 "code" → 返回 -1
+L526  return r == 1;   /* -1 != 1 → 判定失败 */
+L633  snprintf(message, ..., "响应校验未通过: %.110s", response + header_end)
+      → 日志里打印的是被截断的响应头前 110 字符
+```
+
+**这就是用户看到的现象**：明明消息已经发到飞书群，程序却报"响应校验未通过"，并触发重试导致重复推送。
+
+#### 4.4 需要做的修改
+
+**文件：`src/webhook.c`，共 3 处、4 个数字。**
+
+修改点 A —— 第 571 行（缓冲区分配）：
+
+```c
+/* 修改前 */
+response = (char *)malloc(1024);
+
+/* 修改后 */
+response = (char *)malloc(8192);
+```
+
+修改点 B —— 第 600 行（循环上限）：
+
+```c
+/* 修改前 */
+if (response_len >= 1023)
+    break;
+
+/* 修改后 */
+if (response_len >= 8191)
+    break;
+```
+
+修改点 C —— 第 602-603 行（单次读取长度）：
+
+```c
+/* 修改前 */
+ret = alice_transport_read(&transport, response + response_len,
+                           1023 - response_len);
+
+/* 修改后 */
+ret = alice_transport_read(&transport, response + response_len,
+                           8191 - response_len);
+```
+
+**重要**：三处必须一起改，否则缓冲区大小与检查条件不一致会导致越界写或提前 break。
+
+#### 4.5 建议的做法（更健壮）
+
+如果不想写死数字，可以引入宏：
+
+```c
+/* 在文件顶部（#include 之后）加 */
+#define SW_RESP_BUF  8192
+
+/* 然后三处改为 */
+response = (char *)malloc(SW_RESP_BUF);
+if (response_len >= SW_RESP_BUF - 1) break;
+ret = alice_transport_read(&transport, response + response_len,
+                           SW_RESP_BUF - 1 - response_len);
+```
+
+这样以后调整只需改一处。
+
+#### 4.6 更彻底的做法（可选）
+
+如果想彻底解决大响应问题，可以改成**动态扩容**：
+
+```c
+size_t resp_cap = 4096;
+response = (char *)malloc(resp_cap);
+
+for (;;) {
+    if (response_len + 1 >= resp_cap) {
+        /* 缓冲区不够，翻倍扩容 */
+        char *nb = (char *)realloc(response, resp_cap * 2);
+        if (!nb) { /* 内存不足，退出 */ break; }
+        response = nb;
+        resp_cap *= 2;
+        if (resp_cap > 65536) break;   /* 上限保护 */
+    }
+    ret = alice_transport_read(&transport, response + response_len,
+                               resp_cap - 1 - response_len);
+    /* ... 其余逻辑不变 ... */
+}
+```
+
+**注意**：`cleanup:` 标签处用的是 `free(response)`，realloc 后仍是同一个指针，无需额外改。
+
+---
+
+## 三、其它可选改进
+
+### 3.1 错误信息截断（`%.110s`）
+
+**现状**：校验失败时只打印响应的前 110 字符，排查困难。
+
+**位置**：`src/webhook.c` 第 633 行
+
+```c
+snprintf(message, sizeof(message), "响应校验未通过: %.110s",
+         response + header_end);
+```
+
+**建议**：增大到 300 或 500，同时把 message 缓冲区从 200 加大。
+
+```c
+/* 第 632 行附近 */
+char message[600];                                    /* 200 → 600 */
+snprintf(message, sizeof(message), "响应校验未通过: %.500s",
+         response + header_end);                      /* 110 → 500 */
+```
+
+**价值**：下次出问题时日志里能看到完整响应体，快速定位。
+
+### 3.2 记录响应长度（便于排查）
+
+在校验失败的分支里，可以额外打印实际读到的长度和声明的 Content-Length：
+
+```c
+snprintf(message, sizeof(message),
+         "响应校验未通过(读到 %zu B, 声明 %ld B): %.300s",
+         response_len, body_len, response + header_end);
+```
+
+### 3.3 自动重试导致的重复推送
+
+**现象**：程序判定失败后排队重试（日志「已排队，10 秒后重试」「第 1/3 次重试」），但消息实际已送达 → 重复推送到群里。
+
+**根因**：问题 4 修复后，飞书应能正确判定成功，重试自然消失。
+
+**如果仍要加固**（可选）：可以在 HTTP 请求成功后即视为"已发送"，不依赖响应体校验。但这会失去失败检测能力，**不建议**。
+
+---
+
+## 四、构建方法
+
+### 4.1 工具链要求
+
+**必须使用匹配的 Buildroot 交叉工具链**，不能随便用 `apt install gcc-arm-linux-gnueabi`（那是 glibc 版，与设备的 uClibc 不匹配）。
+
+已验证可用的工具链：
+
+```
+arm-buildroot-linux-uclibcgnueabi-gcc
+  GCC 4.9.3
+  uClibc（与设备 0.9.33.2 同族）
+  目标：ARM32 / 小端 / 静态链接
+```
+
+**工具链目录结构**（Buildroot 输出）：
+
+```
+toolchain/
+  host/
+    usr/
+      bin/
+        arm-buildroot-linux-uclibcgnueabi-gcc       ← 主编译器
+        arm-buildroot-linux-uclibcgnueabi-ld
+        arm-buildroot-linux-uclibcgnueabi-ar
+        arm-buildroot-linux-uclibcgnueabi-strip
+        ...
+      arm-buildroot-linux-uclibcgnueabi/
+        sysroot/                                     ← 目标 sysroot
+```
+
+**获取方式**：位于原工具包 `zxic-smsims-kit` 的同级仓库
+`alice-pusher-bot-zxic/toolchain/`（7509 个文件，121.80 MB）。
+
+### 4.2 make.sh 的查找逻辑
+
+脚本会按顺序查找工具链：
+
+```sh
+TOOLCHAIN_DIR=${ALICE_TOOLCHAIN:-}
+if [ -z "$TOOLCHAIN_DIR" ]; then
+    for candidate in \
+        "$ROOT_DIR/toolchain" \
+        "$ROOT_DIR/ref/alice-pusher-bot-zxic-main/toolchain" \
+        "$ROOT_DIR/../ref/alice-pusher-bot-zxic-main/toolchain"; do
+        [ -d "$candidate" ] && TOOLCHAIN_DIR="$candidate" && break
+    done
+fi
+SDK_CC="$TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
+```
+
+**所以有两种用法**：
+
+```sh
+# 方式 1：显式指定（推荐）
+export ALICE_TOOLCHAIN=/abs/path/to/toolchain
+sh make.sh arm
+
+# 方式 2：把 toolchain 放到 ./toolchain/ 下
+cp -r /path/to/toolchain ./toolchain
+sh make.sh arm
+```
+
+### 4.3 编译命令
+
+```sh
+# 交叉编译 ARM32（目标设备用）
+sh make.sh arm
+# 输出: output/smswebhook
+
+# 编译主机测试版（x86_64，用于本地功能测试）
+sh make.sh host
+# 输出: output/smswebhook-host
+```
+
+### 4.4 编译脚本做了什么
+
+`make.sh` 的核心逻辑（6,570 B）：
+
+```sh
+SOURCES="src/main.c src/httpd.c src/config.c src/smsdb.c \
+         src/webhook.c src/mail.c src/bearssl_transport.c"
+
+BEARSSL_SOURCES="
+  src/codec/*.c src/ec/*.c src/hash/*.c src/int/*.c
+  src/mac/*.c src/rsa/*.c src/symcipher/*.c src/x509/*.c
+"
+
+SQLITE_DIR="third_party/sqlite"    # sqlite3.c 9 MB
+
+# 交叉编译时：
+#   CC = $TOOLCHAIN_DIR/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc
+#   编译所有源码 + bearssl + sqlite3.c
+#   静态链接（-static）
+#   输出 output/smswebhook
+#   可选 strip
+```
+
+### 4.5 编译产物的验证
+
+编译完成后，验证 ELF 属性与设备匹配：
+
+```sh
+# 1. 文件类型
+file output/smswebhook
+# 期望: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV),
+#       statically linked, stripped
+
+# 2. 架构确认
+readelf -h output/smswebhook | grep -E "Class|Data|Machine|Type"
+# 期望: Class: ELF32
+#       Data: 2's complement, little endian
+#       Machine: ARM
+#       Type: EXEC
+
+# 3. 确认静态链接（无解释器）
+readelf -l output/smswebhook | grep -i interpreter
+# 期望: 无输出（静态链接的程序没有 PT_INTERP）
+
+# 4. 大小对比
+ls -l output/smswebhook
+# 参考: 旧版 795,208 B，新版 860,744 B
+# 你的编译产物在 800KB ~ 1MB 之间都正常
+
+# 5. 在设备上验证（最可靠）
+adb push output/smswebhook /tmp/smswebhook-test
+adb shell chmod 755 /tmp/smswebhook-test
+adb shell /tmp/smswebhook-test -h
+# 期望: 打印用法，包含「默认端口: 32095」
+```
+
+---
+
+## 五、部署到设备
+
+### 5.1 备份现有版本（必须）
+
+```sh
+adb pull /mnt/userdata/smswebhook/smswebhook ./smswebhook.backup
+# 或如果安装在 smsims 目录
+adb pull /mnt/userdata/smsims/smswebhook ./smswebhook.backup
+```
+
+### 5.2 替换二进制
+
+```sh
+# 1. 停止服务
+adb shell /mnt/userdata/smswebhook/stop.sh
+# 或
+adb shell /mnt/userdata/smsims/stop.sh
+
+# 2. 推送新版本
+adb push output/smswebhook /mnt/userdata/smswebhook/smswebhook
+adb shell chmod 755 /mnt/userdata/smswebhook/smswebhook
+
+# 3. 启动服务
+adb shell /mnt/userdata/smswebhook/start.sh
+
+# 4. 验证
+adb shell netstat -lnt | grep 32095
+adb shell curl -s http://127.0.0.1:32095/api/status
+```
+
+### 5.3 验证修复效果
+
+```sh
+# 看日志
+adb shell tail -50 /tmp/smswebhook.log
+
+# 触发一次测试推送（网页操作或 API）
+# 检查飞书是否收到，且日志不再报"响应校验未通过"
+
+# 关键：如果日志里还有 "Content-Length: 1301" 之类的截断，
+# 说明缓冲区还是太小
+```
+
+### 5.4 失败回滚
+
+```sh
+adb shell /mnt/userdata/smswebhook/stop.sh
+adb push ./smswebhook.backup /mnt/userdata/smswebhook/smswebhook
+adb shell chmod 755 /mnt/userdata/smswebhook/smswebhook
+adb shell /mnt/userdata/smswebhook/start.sh
+```
+
+---
+
+## 六、GitHub Actions 自动编译方案
+
+### 6.1 为什么用 Actions
+
+本地（Windows）没有可用的 ARM 交叉编译器：
+
+| 组件 | 状态 |
+|---|---|
+| 本机 gcc/clang/make | ❌ 全无 |
+| Buildroot 工具链 | ⚠️ 有，但是 Linux ELF，Windows 无法执行 |
+| WSL | ⚠️ 只有 docker-desktop（不适合编译） |
+| Docker Desktop | ⚠️ 已装但未运行 |
+
+GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省事的方案。
+
+### 6.2 工具链的三种获取方式
+
+| 方案 | 做法 | 优缺点 |
+|---|---|---|
+| **A（推荐）** | 把 121.8 MB 的 toolchain 打包放 GitHub Release | 稳定、一次性上传、Actions 里 wget 下载 |
+| B | 提交到仓库（Git LFS） | 仓库会很大，clone 慢 |
+| C | Actions 里 `apt install gcc-arm-linux-gnueabi` | ⚠️ glibc 版，与设备 uClibc 不匹配，**不推荐** |
+
+### 6.3 示例 workflow
+
+保存为 `.github/workflows/build.yml`：
+
+```yaml
+name: Build smswebhook (ARM32)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download toolchain
+        run: |
+          # 方式 1：从 Releases 下载（推荐）
+          wget -q https://github.com/bcmdy/smswebhook/releases/download/toolchain-v1/toolchain.tar.gz
+          tar xzf toolchain.tar.gz
+          chmod -R +x toolchain/host/usr/bin/
+
+      - name: Verify toolchain
+        run: |
+          ./toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc --version
+
+      - name: Build
+        run: |
+          export ALICE_TOOLCHAIN="$PWD/toolchain"
+          sh make.sh arm
+
+      - name: Verify output
+        run: |
+          file output/smswebhook
+          readelf -h output/smswebhook | grep -E "Class|Data|Machine|Type"
+          ls -l output/smswebhook
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smswebhook-arm
+          path: output/smswebhook
+          retention-days: 30
+```
+
+### 6.4 工具链打包上传的步骤
+
+在本地（Windows）执行：
+
+```powershell
+# 1. 打包（注意保留权限位——Windows 打包会丢失执行位）
+# 建议在 WSL 或 Linux 下打包：
+tar czf toolchain.tar.gz toolchain/
+
+# 2. 或用 7-Zip 打包成 .tar.gz（Windows 下可行，但权限位可能丢失）
+# Actions 里用 chmod -R +x 补救
+```
+
+**重要**：Windows 的 tar/zip 会丢失 Unix 权限位，务必在 Actions 里
+`chmod -R +x toolchain/host/usr/bin/` 补救。
+
+### 6.5 备选：用 Docker 镜像
+
+如果不想传 121 MB 工具链，也可以找现成的 buildroot 工具链镜像：
+
+```yaml
+- name: Build in container
+  uses: docker://ghcr.io/some-org/buildroot-toolchain:latest
+```
+
+需要自己找匹配 uClibc 的镜像，不如方案 A 可控。
+
+---
+
+## 七、代码结构速查
+
+### 7.1 文件职责
+
+| 文件 | 行数（约） | 职责 |
+|---|---|---|
+| `src/main.c` | 2,000+ | 主程序、参数解析、守护循环、Web API 路由 |
+| `src/webui.h` | 900+ | Web 管理界面的 HTML（C 字符串常量） |
+| **`src/webhook.c`** | **701** | **HTTP 请求发送、响应读取与校验（★核心）** |
+| `src/smsdb.c` | 500+ | SQLite 短信库读取与清理 |
+| `src/mail.c` | 400+ | SMTP 邮件推送（支持 SSL/STARTTLS） |
+| `src/config.c` | 400+ | 配置文件解析与保存 |
+| `src/bearssl_transport.c` | 300+ | BearSSL TLS 封装 + TCP 读写 |
+| `src/httpd.c` | 200+ | 内置 HTTP 服务端（提供 Web UI 和 API） |
+
+### 7.2 `webhook.c` 关键函数
+
+| 函数 | 行号 | 作用 |
+|---|---|---|
+| `find_header_end()` | ~425 | 找 `\r\n\r\n`，返回响应头长度 |
+| **`parse_content_length()`** | **440** | **解析响应头里的 Content-Length** |
+| `json_field_zero()` | 458 | 判断 JSON 某字段是否为 0 |
+| `json_field_equals()` | 479 | 判断 JSON 某字段是否等于指定值 |
+| **`body_reports_ok()`** | **511** | **校验响应体（各平台字段名不同）** |
+| `post_body()` | 541 | 发送 HTTP POST 并读取响应（★改缓冲区在这里） |
+| `sw_send_webhook()` | ~650 | 对外入口，组装各平台请求体 |
+
+### 7.3 平台字段对照（`body_reports_ok` 实现）
+
+| platform 值 | 自动识别字段 | 成功条件 |
+|---|---|---|
+| `wecom`（企业微信） | `errcode` | `errcode == 0` |
+| `dingtalk`（钉钉） | `errcode` | `errcode == 0` |
+| `feishu`（飞书） | **`code`**（优先）→ `StatusCode` | `code == 0` |
+| `custom`（自定义） | 用户填的 `vkey`；留空则 `code` → `errcode` | 等于 `vval`（默认 `"0"`） |
+
+### 7.4 配置文件格式
+
+`/mnt/userdata/etc_rw/smswebhook.conf`：
+
+```properties
+enabled=1
+listen_port=32095
+interval=10
+keep_sms=99
+baseline=1
+sms_db=/mnt/userdata/etc_rw/sms.db
+headtxt=【随身WIFI】
+
+# 邮件
+mail_enabled=0
+mail_host=smtp.qq.com
+mail_port=465
+mail_security=ssl
+...
+
+# 平台 0~3（四个目标）
+t0_enabled=1
+t0_name=钉钉
+t0_platform=dingtalk
+t0_webhook=https://oapi.dingtalk.com/robot/send?access_token=xxx
+t0_verify=1
+t0_vkey=              ← 留空则自动识别
+t0_vval=0
+...
+```
+
+**配置缺失时程序会自动生成默认值**（`listen_port=32095`、`interval=10`、`keep_sms=99`）。
+
+---
+
+## 八、给后续对话的操作清单
+
+按顺序执行即可：
+
+```
+□ 步骤 1：读本文档 + 看 src/webhook.c 第 440-640 行
+           理解现有逻辑（重点是 post_body 函数的读取循环）
+
+□ 步骤 2：改 src/webhook.c 的缓冲区
+           · L571: malloc(1024) → malloc(8192)
+           · L600: >= 1023 → >= 8191
+           · L602-603: 1023 - response_len → 8191 - response_len
+           （建议用 #define SW_RESP_BUF 8192 统一管理）
+
+□ 步骤 3：改错误信息截断（可选但推荐）
+           · L632: char message[200] → char message[600]
+           · L633: %.110s → %.500s
+
+□ 步骤 4：提交修改
+           git add src/webhook.c
+           git commit -m "修复：响应缓冲区从 1024 B 增大到 8192 B"
+
+□ 步骤 5：配置 GitHub Actions
+           · 创建 .github/workflows/build.yml（参考 6.3 节）
+           · 上传 toolchain 到 Releases（参考 6.4 节）
+           · push 触发构建
+
+□ 步骤 6：下载 Artifacts，验证 ELF 属性（参考 4.5 节）
+
+□ 步骤 7：部署到设备并验证飞书推送（参考 5.2 / 5.3 节）
+```
+
+---
+
+## 九、常见问题
+
+### Q1：为什么不用 apt 装交叉编译器？
+
+`apt install gcc-arm-linux-gnueabi` 装的是 **glibc** 版。目标设备是 **uClibc 0.9.33.2**。
+
+虽然静态链接理论上能把 libc 编进去，但：
+- glibc 静态链接体积大（> 1 MB）
+- 某些系统调用/结构体定义可能不一致
+- 可能运行时报 `Illegal instruction` 或段错误
+
+**必须用 uClibc 工具链**（就是原 kit 里那个）。
+
+### Q2：编译产物大小多少算正常？
+
+| 版本 | 大小 | 说明 |
+|---|---|---|
+| 旧版（设备上） | 795,208 B | 已 strip |
+| 新版（kit 里） | 860,744 B | 已 strip |
+| 你的产物 | 800 KB ~ 1 MB | 正常范围 |
+
+如果产物 **< 100 KB**，说明没编进 sqlite3.c（那是 9 MB 的源码，编完约 500 KB）。
+如果 **> 2 MB**，可能是没 strip。
+
+### Q3：`make.sh arm` 报找不到工具链怎么办？
+
+```sh
+# 1. 显式指定
+export ALICE_TOOLCHAIN=/abs/path/to/toolchain
+sh make.sh arm
+
+# 2. 确认工具链路径正确
+ls $ALICE_TOOLCHAIN/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc
+# 应该有这个文件
+
+# 3. 确认有执行权限
+chmod +x $ALICE_TOOLCHAIN/host/usr/bin/*
+```
+
+### Q4：能不能在 Windows 上直接编译？
+
+**不能**。原因：
+1. Windows 没有 ARM 交叉编译器
+2. 现成的 Buildroot 工具链是 Linux ELF，Windows 执行不了
+3. 项目用 `make.sh`（sh 脚本），依赖 Unix 环境
+
+**必须用**：GitHub Actions / WSL / Linux 机器 / Docker。
+
+### Q5：修好缓冲区后，还需要改校验逻辑吗？
+
+**不需要**。本仓库源码的问题 1~3 已修复，只差问题 4（缓冲区）。
+
+修好缓冲区后：
+- 钉钉/企微：`errcode == 0` → 通过
+- 飞书：`code == 0` → 通过
+- 自定义：按用户填的 `vkey` 校验
+
+### Q6：怎么在本地测试（不用设备）？
+
+```sh
+sh make.sh host
+./output/smswebhook-host -c /tmp/test.conf
+```
+
+然后用 curl 模拟 webhook 服务器：
+
+```sh
+# 起一个 mock 服务器
+python3 -m http.server 8888 &
+# 或者用 nc
+nc -l 8888
+```
+
+在配置里把 webhook 指向 `http://127.0.0.1:8888`，观察程序日志。
+
+**注意**：`test-host.sh` 可能已有部分测试逻辑，看一眼它。
+
+---
+
+## 十、参考数据（实测）
+
+### 10.1 平台响应特征（2026-12-08 实测，各 5 次一致）
+
+| 平台 | 响应头 | 响应体 | 合计 | 响应体内容（假 token） |
+|---|---|---|---|---|
+| 钉钉 | 224 B | 48 B | 272 B | `{"errcode":300005,"errmsg":"token is not exist"}` |
+| 飞书 | **1,301 B** | 85 B | **1,386 B** | `{"code":19001,"data":{},"msg":"param invalid: incoming webhook access token invalid"}` |
+
+**成功时**：
+
+| 平台 | 响应体 |
+|---|---|
+| 钉钉 | `{"errcode":0,"errmsg":"ok"}` |
+| 飞书 | `{"code":0,"data":{},"msg":"success"}` |
+
+### 10.2 设备现状（供参考）
+
+| 项目 | 值 |
+|---|---|
+| 设备型号 | 中兴 F32 Pro（armv7l / 3.4.110-rt140） |
+| 已安装版本 | 旧版 795,208 B（md5 `03432a673c1d6881...`） |
+| 服务端口 | :32095 |
+| 配置路径 | `/mnt/userdata/etc_rw/smswebhook.conf`（1,336 B） |
+| 当前问题 | 飞书推送显示"失败"但消息实际送达，导致重复推送 |
+
+### 10.3 工具链信息
+
+| 项目 | 值 |
+|---|---|
+| 名称 | arm-buildroot-linux-uclibcgnueabi |
+| GCC | 4.9.3 |
+| libc | uClibc（与设备 0.9.33.2 同族） |
+| 位置 | `alice-pusher-bot-zxic/toolchain/` |
+| 大小 | 7,509 文件 / 121.80 MB |
+| 结构 | `host/usr/bin/`（编译器）+ `host/usr/arm-buildroot-linux-uclibcgnueabi/sysroot/`（sysroot） |
