@@ -105,10 +105,27 @@ jobs:
             exit 1
           fi
           tar tzf toolchain.tar.gz >/dev/null
-          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
-          # 确认包内确实有 gcc driver 与 sysroot 的核心文件
-          tar tzf toolchain.tar.gz | grep -q 'arm-buildroot-linux-uclibcgnueabi-gcc$'
-          tar tzf toolchain.tar.gz | grep -q 'sysroot/usr/lib/libc.a$'
+          # 注意两点：
+          # 1) 不要用 `tar tzf ... | grep -q`：pipefail 下 grep -q 匹配到就退出，
+          #    上游 tar 会收到 SIGPIPE 返回非零，整条管道被判失败（实测会误报）。
+          # 2) case 的 `*` 可以跨行匹配，但模式必须带结尾 `*`，否则等于要求
+          #    整个多行列表以该路径结尾——那是错的（grep 的 `$` 是行尾，
+          #    case 没有这个语义）。这里统一写成 `*路径*`。
+          LIST=$(tar tzf toolchain.tar.gz)
+          COUNT=$(tar tzf toolchain.tar.gz | wc -l)
+          echo "包内文件数: $COUNT"
+          case "$LIST" in
+          *arm-buildroot-linux-uclibcgnueabi-gcc*)
+            echo "OK: 包内有 gcc driver" ;;
+          *)
+            echo "::error::包内缺少 gcc driver"; exit 1 ;;
+          esac
+          case "$LIST" in
+          *sysroot/usr/lib/libc.a*)
+            echo "OK: 包内有 sysroot/usr/lib/libc.a" ;;
+          *)
+            echo "::error::包内缺少 sysroot/usr/lib/libc.a"; exit 1 ;;
+          esac
 
       # ---- 路径 B：从 Buildroot 源码现编（勾选 regen_toolchain）----
       - name: 安装 Buildroot 依赖
@@ -239,19 +256,26 @@ jobs:
           if [ ! -x "$READELF" ]; then
             READELF=arm-linux-gnueabi-readelf
           fi
-          "$READELF" -h output/smswebhook | grep -E 'Class|Data|Machine|Type'
-          "$READELF" -h output/smswebhook | grep -q 'Machine:.*ARM'
-          # 关键：必须是 soft-float ABI，与设备一致
-          FLAGS=$("$READELF" -h output/smswebhook | sed -n 's/.*Flags: *//p' | head -1)
+          # 全部用变量 + case 判断，避免 `readelf | grep -q` 在 pipefail 下的
+          # SIGPIPE 误报（grep -q 提前退出会让 readelf 返回非零）。
+          HDR=$("$READELF" -h output/smswebhook)
+          printf '%s\n' "$HDR"
+          case "$HDR" in
+          *Machine:*ARM*) echo "OK: Machine 为 ARM" ;;
+          *) echo "::error::架构不是 ARM"; exit 1 ;;
+          esac
+          FLAGS=$(printf '%s\n' "$HDR" | sed -n 's/.*Flags: *//p' | head -1)
           echo "ELF flags: $FLAGS"
           case "$FLAGS" in
           *soft-float*) echo "OK: soft-float ABI" ;;
           *) echo "::error::期望 soft-float ABI，实际为 $FLAGS"; exit 1 ;;
           esac
-          if "$READELF" -l output/smswebhook | grep -q INTERP; then
-            echo "::error::产物包含 PT_INTERP，不是静态链接"
-            exit 1
-          fi
+          # 静态链接：不应出现 PT_INTERP
+          SEGS=$("$READELF" -l output/smswebhook)
+          case "$SEGS" in
+          *INTERP*) echo "::error::产物包含 PT_INTERP，不是静态链接"; exit 1 ;;
+          *) echo "OK: 无 PT_INTERP（静态链接）" ;;
+          esac
           SIZE=$(stat -c%s output/smswebhook)
           echo "产物大小: $SIZE 字节"
           if [ "$SIZE" -lt 300000 ]; then
