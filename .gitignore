@@ -5,9 +5,13 @@ output/
 *.o
 *.tmp
 
+# Buildroot 工作目录（源码 + 下载 + 编译输出，体积很大，不入库）
+.buildroot/
+
 # 完整工具链目录（体积大，不入库）；精简包 toolchain.tar.gz 已入库
 toolchain/
 toolchain-full.tar.gz
+br.tar.gz
 
 # 编辑器/系统
 .vscode/
