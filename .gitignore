@@ -1,13 +1,13 @@
 # 构建产物
 .build/
+.toolchain/
 output/
 *.o
-*.a
 *.tmp
 
-# 工具链（不入库，通过 Release 或本地提供）
+# 完整工具链目录（体积大，不入库）；精简包 toolchain.tar.gz 已入库
 toolchain/
-toolchain.tar.gz
+toolchain-full.tar.gz
 
 # 编辑器/系统
 .vscode/

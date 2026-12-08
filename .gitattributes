@@ -3,13 +3,19 @@
 *.so   binary
 *.exe  binary
 
+# 精简工具链包：必须按二进制原样提交，任何换行/编码转换都会损坏压缩包
+*.tar.gz  binary
+
 third_party/**  -text
 toolchain/**    -text
 
-# C 源码与脚本
-*.c    text eol=lf
-*.h    text eol=lf
-*.sh   text eol=lf
-*.md   text eol=lf
-*.yml  text eol=lf
-*.yaml text eol=lf
+# 构建脚本、CI 配置、Dockerfile 等：一律 LF，否则在 Linux/容器里会执行失败
+*.c        text eol=lf
+*.h        text eol=lf
+*.sh       text eol=lf
+*.md       text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+Dockerfile text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

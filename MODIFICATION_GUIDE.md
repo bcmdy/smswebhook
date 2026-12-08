@@ -336,9 +336,11 @@ snprintf(message, sizeof(message),
 
 ### 4.1 工具链要求
 
-**必须使用匹配的 Buildroot 交叉工具链**，不能随便用 `apt install gcc-arm-linux-gnueabi`（那是 glibc 版，与设备的 uClibc 不匹配）。
+**目标 ABI 必须匹配设备的 uClibc**，不能直接用 `apt install gcc-arm-linux-gnueabi` 的
+glibc sysroot。但注意：apt 的那个**编译器前端**是可以用的，只要 `--sysroot` 指向
+Buildroot 的 uClibc sysroot 即可（见 4.2.1 节）。
 
-已验证可用的工具链：
+完整 Buildroot 工具链：
 
 ```
 arm-buildroot-linux-uclibcgnueabi-gcc
@@ -347,7 +349,7 @@ arm-buildroot-linux-uclibcgnueabi-gcc
   目标：ARM32 / 小端 / 静态链接
 ```
 
-**工具链目录结构**（Buildroot 输出）：
+**完整工具链目录结构**（Buildroot 输出）：
 
 ```
 toolchain/
@@ -366,9 +368,52 @@ toolchain/
 **获取方式**：位于原工具包 `zxic-smsims-kit` 的同级仓库
 `alice-pusher-bot-zxic/toolchain/`（7509 个文件，121.80 MB）。
 
-### 4.2 make.sh 的查找逻辑
+### 4.1.1 仓库内的精简工具链（推荐）
 
-脚本会按顺序查找工具链：
+完整工具链 121.8 MB，不适合入库。本仓库改为入库一个**精简包**
+`toolchain.tar.gz`（约 4 MB，约 1,160 个文件），只包含编译真正需要的三部分：
+
+| 内容 | 作用 | 大小 |
+|---|---|---|
+| `host/usr/<prefix>/sysroot/` | 目标头文件 + `libc.a` + `crt*.o` | ~9 MB（压缩后主要部分） |
+| `host/usr/lib/gcc/<prefix>/4.9.3/libgcc.a` | 64 位除法等辅助例程 | 5.4 MB |
+| `host/usr/bin/<prefix>-gcc` | **只用来查询** `-print-sysroot` / `-print-libgcc-file-name` | 0.9 MB |
+
+被剔除的内容：`cc1`/`cc1plus`（编译前端交给 apt 的 `arm-linux-gnueabi-gcc`）、
+`binutils`（用系统自带的）、`sysroot/usr/share`（3.8 MB，编译无关）、gdb 等。
+
+这样 clone 后即可编译，不必再找 121 MB 的完整工具链。
+
+**重新生成精简包**（换了完整工具链时）：
+
+```sh
+sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain   # 打包并编译
+sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain --pack-only  # 只打包
+# 或直接调用打包脚本
+sh scripts/pack-toolchain.sh /path/to/full/toolchain toolchain.tar.gz
+```
+
+### 4.2 构建入口 `build.sh`
+
+`build.sh` 提供两种工具链获取方式，最终都解压到 `.toolchain/` 再交给 `make.sh`：
+
+| 模式 | 命令 | 说明 |
+|---|---|---|
+| **用仓库内的包**（默认） | `sh build.sh arm`<br>`sh build.sh --with-repo-tc arm` | 直接用 `./toolchain.tar.gz`，CI 走这条 |
+| **现场生成** | `sh build.sh --gen-toolchain --tc-dir <完整工具链>` | 先从完整工具链提取最小集打包，再编译 |
+
+其他参数：
+
+```sh
+sh build.sh host        # 主机测试版
+sh build.sh all         # 主机版 + ARM 版
+sh build.sh --help      # 全部选项
+```
+
+### 4.2.2 make.sh 的工具链查找逻辑
+
+`make.sh` 是底层脚本，`build.sh` 会把解压后的路径通过 `ALICE_TOOLCHAIN` 传给它。
+直接调用 `make.sh` 时，脚本会按顺序查找工具链：
 
 ```sh
 TOOLCHAIN_DIR=${ALICE_TOOLCHAIN:-}
@@ -389,17 +434,19 @@ SDK_CC="${CROSS_PREFIX}gcc"
 `strip` / `readelf` 也优先使用工具链自带的同名工具，不再依赖宿主 PATH 里存在
 `arm-linux-gnueabi-strip`。
 
-**所以有两种用法**：
+**直接调用 make.sh 的用法**：
 
 ```sh
-# 方式 1：显式指定（推荐）
+# 方式 1：显式指定
 export ALICE_TOOLCHAIN=/abs/path/to/toolchain
 sh make.sh arm
 
-# 方式 2：把 toolchain 放到 ./toolchain/ 下
+# 方式 2：把完整工具链放到 ./toolchain/ 下
 cp -r /path/to/toolchain ./toolchain
 sh make.sh arm
 ```
+
+> 日常构建建议用 `build.sh`，它会自动解压 `toolchain.tar.gz` 并检查前置依赖。
 
 ### 4.2.1 编译前端（`CC`）的选择
 
@@ -410,6 +457,10 @@ sh make.sh arm
 | 宿主存在 `arm-linux-gnueabi-gcc`（CI 走这条） | `arm-linux-gnueabi-gcc` |
 | 否则 | 工具链自带的 `arm-buildroot-linux-uclibcgnueabi-gcc` |
 | 显式传 `CC=...` | 以传入值为准 |
+
+**重要**：精简包 `toolchain.tar.gz` 里**没有 `cc1`**，所以必须装 apt 前端：
+`sudo apt-get install gcc-arm-linux-gnueabi`。`build.sh` 会检查这一项，缺失时直接报错
+并给出安装命令，避免落到「gcc 4.9.3 缺 `libmpfr.so.4`」那个坑上。
 
 ### 4.3 编译命令
 
@@ -453,24 +504,25 @@ SQLITE_DIR="third_party/sqlite"    # sqlite3.c 9 MB
 ```sh
 # 1. 文件类型
 file output/smswebhook
-# 期望: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV),
-#       statically linked, stripped
+# 实测: ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV),
+#       statically linked, BuildID[sha1]=..., stripped
 
 # 2. 架构确认
-readelf -h output/smswebhook | grep -E "Class|Data|Machine|Type"
+.toolchain/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-readelf \
+    -h output/smswebhook | grep -E "Class|Data|Machine|Type"
 # 期望: Class: ELF32
 #       Data: 2's complement, little endian
 #       Machine: ARM
 #       Type: EXEC
 
 # 3. 确认静态链接（无解释器）
-readelf -l output/smswebhook | grep -i interpreter
+... readelf -l output/smswebhook | grep -i interpreter
 # 期望: 无输出（静态链接的程序没有 PT_INTERP）
 
 # 4. 大小对比
 ls -l output/smswebhook
-# 参考: 旧版 795,208 B，新版 860,744 B
-# 你的编译产物在 800KB ~ 1MB 之间都正常
+# 实测: 807,508 B（旧版 795,208 B / 新版 860,744 B）
+# 800KB ~ 1MB 之间都正常。小于 100 KB 说明没编进 sqlite3。
 
 # 5. 在设备上验证（最可靠）
 adb push output/smswebhook /tmp/smswebhook-test
@@ -550,52 +602,48 @@ adb shell /mnt/userdata/smswebhook/start.sh
 
 GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省事的方案。
 
-### 6.2 工具链的三种获取方式
+### 6.2 工具链的获取方式（已改为入库精简包）
 
-| 方案 | 做法 | 优缺点 |
+| 方案 | 做法 | 结论 |
 |---|---|---|
-| **A（推荐）** | 把 121.8 MB 的 toolchain 打包放 GitHub Release | 稳定、一次性上传、Actions 里 curl 下载 |
-| B | 提交到仓库（Git LFS） | 仓库会很大，clone 慢 |
-| C | Actions 里 `apt install gcc-arm-linux-gnueabi` | ⚠️ 只能当**编译前端**，不能替代 sysroot |
+| **入库精简包（采用）** | `toolchain.tar.gz` 4 MB 提交进仓库 | ✅ clone 即编译，CI 零下载 |
+| 放 Release 下载 121 MB | 体积大、要额外维护上传 | 仅作备选 |
+| 只用 apt `gcc-arm-linux-gnueabi` | glibc sysroot，ABI 不匹配 | ❌ 单独用不行 |
 
-> **重要更正**：方案 C 单独用不行（apt 版是 glibc sysroot）。但**本仓库的做法是
-> 组合使用**——用 apt 的 `arm-linux-gnueabi-gcc` 当编译前端，`--sysroot` 指到
-> Buildroot 工具链的 uClibc sysroot。目标 ABI 由 sysroot 和 `-B` 决定，与前端
-> glibc 无关，产物仍是纯静态 uClibc 程序（已实测验证）。
+> **关键点**：apt 的 `arm-linux-gnueabi-gcc` 只当**编译前端**，`--sysroot` 指向
+> 精简包里的 uClibc sysroot。目标 ABI 由 sysroot 决定，与前端 glibc 无关，
+> 产物是纯静态 uClibc 程序（已实测验证，BuildID 可复现）。
 >
-> 直接用 SDK 自带的 gcc 4.9.3 反而不可行：它的 `cc1` 依赖 `libmpfr.so.4`，
-> 而 Ubuntu 22.04 已不再提供该库。
->
-> `make.sh` 已按此策略自动选择 `CC`（见 4.2.1 节）。
+> 精简包**不含 `cc1`**，所以前端必须来自 apt。反过来也不能用 SDK 自带的
+> gcc 4.9.3：它的 `cc1` 依赖 `libmpfr.so.4`，Ubuntu 22.04 已移除该包。
 
 ### 6.3 实际使用的 workflow
 
-仓库里的 `.github/workflows/build.yml` 就是最终版本，三个 job：
+仓库里的 `.github/workflows/build.yml`，四个 job：
 
 | job | 作用 |
 |---|---|
-| `host-test` | 编译 `output/smswebhook-host`，跑 `scripts/test_response_buffer.sh` |
-| `arm-build` | 下载工具链 → 交叉编译 → 校验 ELF → 上传 artifact |
+| `host-test` | `sh build.sh host` + 跑 `scripts/test_response_buffer.sh` |
+| `arm-build` | 装 apt 前端 → 用仓库内 `toolchain.tar.gz` 编译 → 校验 ELF → 上传 artifact |
+| `regen-toolchain` | 手动触发：下载完整工具链重新生成 `toolchain.tar.gz` 并上传 |
 | `release` | 打 tag 时把产物挂到 Release |
 
 关键步骤摘录：
 
 ```yaml
-      - name: 下载并解压工具链
+      - name: 校验仓库内 toolchain.tar.gz
         run: |
-          set -euxo pipefail
-          mkdir -p toolchain
-          curl -fL --retry 3 -o toolchain.tar.gz "$TOOLCHAIN_URL"
-          tar xzf toolchain.tar.gz -C toolchain
-          # Windows 打包会丢执行位，统一补回
-          find toolchain -type d -name bin -exec sh -c 'chmod -R +x "$1"/*' _ {} \;
+          test -f toolchain.tar.gz
+          tar tzf toolchain.tar.gz >/dev/null      # 完整性
+          SIZE=$(stat -c%s toolchain.tar.gz)
+          if [ "$SIZE" -lt 1000000 ]; then         # 防占位文件/损坏
+            echo "::error::toolchain.tar.gz 疑似损坏"; exit 1
+          fi
 
       - name: 交叉编译
         run: |
-          set -euxo pipefail
-          rm -rf .build output          # 删旧产物，防止失败时校验蒙混过关
-          export ALICE_TOOLCHAIN="$PWD/toolchain"
-          sh make.sh arm 2>&1 | tee cross-build.log
+          rm -rf .build output .toolchain   # 删旧产物，防止校验蒙混过关
+          sh build.sh --with-repo-tc arm 2>&1 | tee cross-build.log
 ```
 
 校验步骤除了 `file` / `readelf`，还检查：
@@ -604,23 +652,36 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 - 无 `PT_INTERP`（确实是静态链接）
 - 大小下限 300 KB（防止没编进 `sqlite3.c`）
 
-### 6.4 工具链打包上传的步骤
+### 6.4 重新生成 toolchain.tar.gz
 
-在 Linux / WSL 下打包（Windows 的 tar 会丢执行位）：
+两种方式：
+
+**方式 A：本地生成（推荐）**
 
 ```sh
-tar czf toolchain.tar.gz toolchain/
-gh release create toolchain-v1 toolchain.tar.gz    # 或用网页上传
+# 从同级仓库的完整工具链重新打包，并立即编译验证
+sh build.sh --gen-toolchain --tc-dir ../alice-pusher-bot-zxic/toolchain
+# 只打包不编译
+sh build.sh --gen-toolchain --tc-dir /path/to/full/toolchain --pack-only
 ```
 
-workflow 里已用 `find ... -exec chmod +x` 兜底，即使权限位丢失也能补救。
-下载地址默认写死在 workflow 的 `TOOLCHAIN_URL`，可用仓库变量 `TOOLCHAIN_URL` 覆盖。
+生成后把 `toolchain.tar.gz` 提交进仓库即可。
 
-### 6.5 备选：用 Docker 镜像
+**方式 B：CI 里生成**
 
-如果不想传 121 MB 工具链，可以在 CI 里直接用已装好依赖的镜像。本仓库验证时
-用的就是 `ubuntu:22.04` + `apt install arm-linux-gnueabi-gcc` 前端 + 挂载
-Buildroot sysroot。
+把完整工具链（`tar czf toolchain-full.tar.gz toolchain/`）传到 Release，然后在
+Actions 页面手动触发 workflow，勾选 `regen_toolchain`，下载 `toolchain-tar-gz`
+artifact 后提交。地址用仓库变量 `FULL_TOOLCHAIN_URL` 指定。
+
+### 6.5 本地验证方法
+
+Windows 下可用 Docker（本次验证就是这么做的）：
+
+```sh
+docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 bash -c '
+  apt-get update && apt-get install -y gcc-arm-linux-gnueabi make &&
+  sh build.sh arm'
+```
 
 注意：**旧版 SDK gcc 4.9.3 的 `cc1` 需要 `libmpfr.so.4`，jammy 已无此包**，
 所以不要试图用 SDK 自己的 gcc 编译，除非同时提供该库。
@@ -641,6 +702,17 @@ Buildroot sysroot。
 | `src/config.c` | 351 | 配置文件解析与保存 |
 | `src/bearssl_transport.c` | 278 | BearSSL TLS 封装 + TCP 读写 |
 | `src/httpd.c` | 241 | 内置 HTTP 服务端（提供 Web UI 和 API） |
+
+### 7.1.1 构建与脚本文件
+
+| 文件 | 职责 |
+|---|---|
+| `build.sh` | **构建入口**：两种工具链获取方式（用仓库包 / 现场生成） |
+| `make.sh` | 底层编译脚本（arm / host），被 `build.sh` 调用 |
+| `scripts/pack-toolchain.sh` | 从完整工具链提取最小集，生成 `toolchain.tar.gz` |
+| `scripts/test_response_buffer.sh` | 响应缓冲区回归测试 |
+| `toolchain.tar.gz` | 精简工具链（4 MB，已入库） |
+| `test-host.sh` | 手工主机测试脚本 |
 
 ### 7.2 `webhook.c` 关键函数
 
@@ -724,19 +796,20 @@ t0_vval=0
 
 ☑ 步骤 5：配置 GitHub Actions
            · .github/workflows/build.yml 已创建
-             - host-test  ：编译主机版 + 跑回归测试
-             - arm-build  ：交叉编译 + 校验 ELF 属性 + 上传产物
-             - release    ：打 tag 时发布
-           · 还需人工完成：把 toolchain 打包上传到 Releases
-             （参考 6.4 节；默认地址见 workflow 的 TOOLCHAIN_URL，
-              也可用仓库变量 TOOLCHAIN_URL 覆盖）
+             - host-test       ：编译主机版 + 跑回归测试
+             - arm-build       ：用仓库内 toolchain.tar.gz 编译 + 校验 ELF
+             - regen-toolchain ：手动触发，重新生成 toolchain.tar.gz
+             - release         ：打 tag 时发布
+           · toolchain.tar.gz（4 MB 精简包）已入库，无需再上传大文件
 
 ☑ 步骤 6：本地已实测验证（Docker + ubuntu:22.04）
            · 主机版编译成功，回归测试 3/3 通过
            · 负向对照：修复前的 webhook.c 跑同一测试 → 失败（证明测试有效）
            · ARM 交叉编译成功：
              ELF 32-bit LSB executable, ARM, EABI5, statically linked, stripped
-             807,508 B，无 PT_INTERP
+             807,508 B，无 PT_INTERP，BuildID 可复现
+           · build.sh 全部模式验证通过：
+             --with-repo-tc / --gen-toolchain / host / all / --help / 缺包报错
 
 □ 步骤 7：部署到设备并验证飞书推送（参考 5.2 / 5.3 节）
            需要真机 adb 连接，当前会话无设备
@@ -761,14 +834,18 @@ t0_vval=0
 
 ### Q1：为什么不用 apt 装交叉编译器？
 
-`apt install gcc-arm-linux-gnueabi` 装的是 **glibc** 版。目标设备是 **uClibc 0.9.33.2**。
+`apt install gcc-arm-linux-gnueabi` 带的 sysroot 是 **glibc**，目标设备是 **uClibc 0.9.33.2**，
+所以**不能**拿它的 sysroot 直接用（静态链接 glibc 体积大、结构体定义可能不一致、
+可能运行时报 `Illegal instruction`）。
 
-虽然静态链接理论上能把 libc 编进去，但：
-- glibc 静态链接体积大（> 1 MB）
-- 某些系统调用/结构体定义可能不一致
-- 可能运行时报 `Illegal instruction` 或段错误
+**但可以把它当编译前端用**：`--sysroot` 指向仓库里 `toolchain.tar.gz` 的 uClibc sysroot，
+`-B` 指向对应库目录。目标 ABI 完全由 sysroot 决定，与前端 glibc 无关。
+本仓库就是这样做的，产物已实测为纯静态 uClibc 程序。
 
-**必须用 uClibc 工具链**（就是原 kit 里那个）。
+反过来，SDK 自带的 gcc 4.9.3 不能直接用：它的 `cc1` 依赖 `libmpfr.so.4`，
+Ubuntu 22.04 起已移除该包（可用 `libmpfr6` 但 soname 不匹配）。
+
+精简包 `toolchain.tar.gz` 因此**只含 sysroot + libgcc + gcc driver，不含 `cc1`**。
 
 ### Q2：编译产物大小多少算正常？
 

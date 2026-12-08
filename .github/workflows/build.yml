@@ -1,12 +1,18 @@
 name: 构建 smswebhook
 
-# 目标设备是 ARM32 / uClibc，必须用 Buildroot 交叉工具链，不能使用 apt 的 glibc 版交叉编译器。
+# 目标设备是 ARM32 / uClibc。工具链以精简包 toolchain.tar.gz 形式随仓库提供
+# （约 4 MB，只含 sysroot + libgcc + gcc driver），不需要下载 121 MB 完整工具链。
 on:
   push:
     branches: ['**']
     tags-ignore: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      regen_toolchain:
+        description: '从 Release 里的完整工具链重新生成 toolchain.tar.gz'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -16,8 +22,8 @@ permissions:
   contents: read
 
 env:
-  # 工具链在 Release 里以单个 tar.gz 提供，由 workflow 下载并解压。
-  TOOLCHAIN_URL: ${{ vars.TOOLCHAIN_URL || 'https://github.com/bcmdy/smswebhook/releases/download/toolchain-v1/toolchain.tar.gz' }}
+  # 仅在 regen_toolchain=true 时需要：完整工具链压缩包地址
+  FULL_TOOLCHAIN_URL: ${{ vars.FULL_TOOLCHAIN_URL || 'https://github.com/bcmdy/smswebhook/releases/download/toolchain-v1/toolchain-full.tar.gz' }}
 
 jobs:
   # ------------------------------------------------------------ 宿主机回归测试 --
@@ -36,21 +42,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential python3 curl file
 
-      - name: 环境自检
-        run: |
-          set -eux
-          cc --version
-          python3 --version
-
       - name: 编译主机测试版
         run: |
           set -euxo pipefail
-          sh make.sh host 2>&1 | tee host-build.log
+          sh build.sh host 2>&1 | tee host-build.log
 
       - name: 响应缓冲区回归测试
         run: |
           set -euxo pipefail
-          # 覆盖问题 4：1301 B 响应头（飞书真实特征）必须能正确解析响应体。
           chmod +x scripts/test_response_buffer.sh
           sh scripts/test_response_buffer.sh output/smswebhook-host 2>&1 | tee regression.log
 
@@ -62,7 +61,7 @@ jobs:
           echo "===== regression.log ====="
           cat regression.log 2>/dev/null || echo "(空)"
 
-      - name: 上传测试产物
+      - name: 上传测试日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -81,59 +80,55 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装依赖
+      - name: 安装交叉编译前端
         run: |
-          set -eux
+          set -euxo pipefail
+          # 编译前端用 apt 的 arm-linux-gnueabi-gcc；目标 ABI 由 toolchain.tar.gz
+          # 里的 uClibc sysroot 决定，与此前端的 glibc 无关。
+          # 不用 SDK 自带 gcc 4.9.3：其 cc1 依赖 libmpfr.so.4，新版 Ubuntu 已移除。
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential python3 curl file tar gzip
+            make python3 curl file gcc-arm-linux-gnueabi
+          arm-linux-gnueabi-gcc --version | head -1
 
-      - name: 下载并解压工具链
+      - name: 校验仓库内 toolchain.tar.gz
         run: |
           set -euxo pipefail
-          mkdir -p toolchain
-          curl -fL --retry 3 --retry-delay 2 -o toolchain.tar.gz "$TOOLCHAIN_URL"
-          tar xzf toolchain.tar.gz -C toolchain --strip-components=0
-          # Windows 打包会丢执行位，统一补回。
-          find toolchain -type d -name bin -exec sh -c 'chmod -R +x "$1"/*' _ {} \;
-          chmod -R +x toolchain/host/usr/bin 2>/dev/null || true
-
-      - name: 校验工具链
-        run: |
-          set -euxo pipefail
-          TC="$PWD/toolchain"
-          test -x "$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc"
-          "$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" --version | head -1
-          SYSROOT=$("$TC/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc" -print-sysroot)
-          echo "sysroot: $SYSROOT"
-          test -f "$SYSROOT/usr/lib/libc.a"
+          test -f toolchain.tar.gz
+          ls -lh toolchain.tar.gz
+          # 体积异常说明包损坏或被占位文件替换
+          SIZE=$(stat -c%s toolchain.tar.gz)
+          if [ "$SIZE" -lt 1000000 ]; then
+            echo "::error::toolchain.tar.gz 仅 $SIZE 字节，疑似损坏"
+            exit 1
+          fi
+          tar tzf toolchain.tar.gz >/dev/null
+          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
 
       - name: 交叉编译
         run: |
           set -euxo pipefail
-          # 删掉可能存在的旧产物：否则构建中途失败时校验会拿旧文件蒙混过关。
-          rm -rf .build output
-          export ALICE_TOOLCHAIN="$PWD/toolchain"
-          sh make.sh arm 2>&1 | tee cross-build.log
+          # 删旧产物，防止构建失败时校验拿旧文件蒙混过关
+          rm -rf .build output .toolchain
+          sh build.sh --with-repo-tc arm 2>&1 | tee cross-build.log
 
       - name: 校验 ELF 属性
         run: |
           set -euxo pipefail
-          TC="$PWD/toolchain/host/usr/bin"
           test -f output/smswebhook
           file output/smswebhook
-          "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -h output/smswebhook \
-            | grep -E 'Class|Data|Machine|Type'
-          "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -h output/smswebhook \
-            | grep -q 'Machine:.*ARM'
-          # 设备是静态链接、无解释器
-          if "$TC/arm-buildroot-linux-uclibcgnueabi-readelf" -l output/smswebhook | grep -q INTERP; then
+          READELF=.toolchain/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-readelf
+          if [ ! -x "$READELF" ]; then
+            READELF=arm-linux-gnueabi-readelf
+          fi
+          "$READELF" -h output/smswebhook | grep -E 'Class|Data|Machine|Type'
+          "$READELF" -h output/smswebhook | grep -q 'Machine:.*ARM'
+          if "$READELF" -l output/smswebhook | grep -q INTERP; then
             echo "::error::产物包含 PT_INTERP，不是静态链接"
             exit 1
           fi
           SIZE=$(stat -c%s output/smswebhook)
           echo "产物大小: $SIZE 字节"
-          # 未编入 sqlite3 的产物会异常小，明显偏离正常范围时直接失败
           if [ "$SIZE" -lt 300000 ]; then
             echo "::error::产物仅 $SIZE 字节，疑似未编入 sqlite3"
             exit 1
@@ -155,6 +150,56 @@ jobs:
             output/smswebhook
             output/sha256.txt
             cross-build.log
+          if-no-files-found: error
+
+  # ------------------------------------------- 可选：重新生成 toolchain.tar.gz --
+  regen-toolchain:
+    name: 重新生成 toolchain.tar.gz
+    if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 下载完整工具链
+        run: |
+          set -euxo pipefail
+          mkdir -p full-tc
+          curl -fL --retry 3 -o full.tar.gz "$FULL_TOOLCHAIN_URL"
+          tar xzf full.tar.gz -C full-tc
+          find full-tc -type d -name bin -exec sh -c 'chmod -R +x "$1"/*' _ {} \;
+          # 兼容压缩包内含一层 toolchain/ 的情况
+          if [ -d full-tc/toolchain ]; then
+            mv full-tc/toolchain full-tc-inner
+            rm -rf full-tc
+            mv full-tc-inner full-tc
+          fi
+          test -x full-tc/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-gcc
+
+      - name: 重新打包
+        run: |
+          set -euxo pipefail
+          sh scripts/pack-toolchain.sh "$PWD/full-tc" "$PWD/toolchain.tar.gz"
+          ls -lh toolchain.tar.gz
+          tar tzf toolchain.tar.gz >/dev/null
+          sha256sum toolchain.tar.gz
+
+      - name: 用新包验证编译
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi
+          rm -rf .build output .toolchain
+          sh build.sh --with-repo-tc arm
+          file output/smswebhook
+          ls -l output/smswebhook
+
+      - name: 上传新的 toolchain.tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-tar-gz
+          path: toolchain.tar.gz
           if-no-files-found: error
 
   # 发布：仅在打 tag 时把产物挂到 Release
