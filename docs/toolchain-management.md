@@ -48,6 +48,7 @@ scripts/
   build-toolchain.sh                 编译工具链 + 打包 + 清单 + 清理 + 推送
   prune-toolchains.sh                清理旧版本化包
   pack-toolchain.sh                  从已有完整工具链提取精简包
+  release.sh                         编译程序 + 打 tag + 创建 GitHub Release
 build.sh                             构建入口，提供工具链选择
 ```
 
@@ -170,6 +171,9 @@ TC_KEEP=2 sh scripts/prune-toolchains.sh
 |---|---|
 | push / PR / 手动未勾选 | 校验并使用仓库保底包（秒级） |
 | 手动勾选 `regen_toolchain` | 从源码现编，产出 `toolchains/tc-*.tar.gz`，复制为 `toolchain.tar.gz` 上传 artifact |
+
+**tag 推送不会触发 CI**。发布 Release 由本地脚本 `scripts/release.sh` 完成，
+见下一节。这样避免"随手推个 tag 就触发一整套耗时构建"的不可控行为。
 
 **CI 里不推送仓库**（`--no-push`），避免 CI 反复产生提交。需要把新工具链
 入库时，从 Actions 下载 artifact 后本地提交。

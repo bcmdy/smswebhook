@@ -16,14 +16,11 @@ name: 构建 smswebhook
 # 这样「本次构建用的是哪个工具链」始终明确、可追溯。
 on:
   push:
-    # 分支与 tag 都要触发：
-    #   · 分支推送 → 普通构建（快速验证）
-    #   · tag 推送 → 完整构建，最后由 release job 发布
-    # 注意不要写 tags-ignore: ['**']，那会把 tag 推送整个排除掉，
-    # 导致 release job（条件为 refs/tags/ 前缀）永远不执行。
-    # tag 推送不会命中 branches 规则，反之亦然，因此可以同时列出。
+    # 只对分支推送自动编译。tag 不再触发生成物构建——
+    # 发布 Release 改由 scripts/release.sh 在本地完成（会先编译再发布），
+    # 避免"推 tag 就触发整套 CI"这种不可控行为。
+    # 同样不要写 tags-ignore，这里只列 branches，tag 自然不匹配。
     branches: ['**']
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -350,41 +347,3 @@ jobs:
             output/sha256.txt
             cross-build.log
           if-no-files-found: error
-
-  # 发布：仅在打 tag 时把产物挂到 Release
-  release:
-    name: 发布 Release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [arm-build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: 下载构建产物
-        uses: actions/download-artifact@v4
-        with:
-          name: smswebhook-arm
-          path: dist
-
-      - name: 下载工具链包
-        uses: actions/download-artifact@v4
-        with:
-          name: toolchain
-          path: toolchain-out
-
-      - name: 重命名产物
-        run: |
-          set -eux
-          ls -l dist toolchain-out
-          cp dist/smswebhook "dist/smswebhook-${{ github.ref_name }}"
-          sha256sum "dist/smswebhook-${{ github.ref_name }}" >> dist/sha256.txt
-          # 一并记录本次 Release 使用的工具链指纹，便于溯源
-          cp toolchain-out/toolchain-sha256.txt "dist/toolchain-sha256.txt"
-
-      - name: 创建 Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/smswebhook-${{ github.ref_name }}
-            dist/sha256.txt
-            dist/toolchain-sha256.txt

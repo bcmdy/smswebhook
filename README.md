@@ -17,7 +17,8 @@
 | 已知缺陷 4（响应缓冲区 1024 B） | ✅ **已修复**（`SW_RESP_BUF` = 8192，见文档 4.0 节） |
 | 回归测试 | ✅ `scripts/test_response_buffer.sh`（含飞书 1301 B 响应头场景） |
 | 工具链 | ✅ `toolchain.tar.gz` 已入库（4 MB 精简包，开箱即用） |
-| CI | ✅ `.github/workflows/build.yml`（宿主机测试 + ARM 交叉编译 + tag 发布） |
+| CI | ✅ `.github/workflows/build.yml`（宿主机测试 + ARM 交叉编译） |
+| 发布 | ✅ `scripts/release.sh`（编译 + 打 tag + 创建 Release） |
 
 ## 目标设备
 
@@ -85,6 +86,27 @@ sh build.sh --toolchain build arm
 
 `sh build.sh --help` 查看全部选项。
 
+## 发布 Release
+
+发布由本地脚本完成，**tag 推送不会触发 CI**：
+
+```sh
+# 编译 + 打 tag + 创建 Release（一条命令）
+sh scripts/release.sh v1.0.0
+
+# 演练，不做任何写操作
+sh scripts/release.sh v1.0.0 --dry-run
+
+# 指定工具链 / 预发布
+sh scripts/release.sh v1.0.1 --toolchain latest
+sh scripts/release.sh v1.1.0-rc1 --prerelease
+```
+
+产物为 `smswebhook-<tag>`（ARM32 静态二进制）与 `sha256.txt`。
+详见 [docs/release.md](docs/release.md)。
+
+`sh build.sh --help` 查看全部选项。
+
 ### 前置依赖
 
 | 依赖 | 说明 |
@@ -104,7 +126,7 @@ sysroot 决定。**不要**用 SDK 自带的 gcc 4.9.3：它的 `cc1` 依赖 `li
 src/                  C 源码
 third_party/          sqlite3 + bearssl
 .github/              GitHub Actions：宿主机测试 + ARM 交叉编译
-scripts/              回归测试 + 工具链编译/打包/清理
+scripts/              回归测试 + 工具链编译/打包/清理 + 发布
 build.sh              构建入口（工具链两种获取方式）
 make.sh               底层编译脚本（arm / host）
 toolchain.tar.gz      保底工具链（4 MB，已入库，永不删除）

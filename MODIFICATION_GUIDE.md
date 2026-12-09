@@ -641,7 +641,7 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 | `host-test` | `sh build.sh host` + 跑 `scripts/test_response_buffer.sh` |
 | `arm-build` | 装 apt 前端 → 用仓库内 `toolchain.tar.gz` 编译 → 校验 ELF → 上传 artifact |
 | `regen-toolchain` | 手动触发：从 Buildroot 源码现编工具链（带缓存，约 40~90 分钟），上传新包 |
-| `release` | 打 tag 时把产物挂到 Release |
+| （无 release job） | 发布改由本地 `scripts/release.sh` 完成，tag 推送不再触发 CI |
 
 关键步骤摘录：
 
@@ -845,7 +845,7 @@ t0_vval=0
              - host-test       ：编译主机版 + 跑回归测试
              - arm-build       ：用仓库内 toolchain.tar.gz 编译 + 校验 ELF
              - regen-toolchain ：手动触发，从源码编译工具链并上传 artifact
-             - release         ：打 tag 时发布
+             - （发布）        ：改由 scripts/release.sh 本地完成，不再由 CI 触发
            · toolchain.tar.gz（4 MB 精简包）已入库，无需再上传大文件
 
 ☑ 步骤 6：本地已实测验证（Docker + ubuntu:22.04）
