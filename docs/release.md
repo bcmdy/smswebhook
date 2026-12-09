@@ -2,9 +2,20 @@
 
 本文档说明如何编译 ARM 产物并发布到 GitHub Release。
 
-## 一、为什么用脚本发布，而不是推 tag 触发 CI
+## 一、两种发布方式
 
-早期做法是「推一个 tag → CI 自动构建 → 自动发布」。这个方式有几个问题：
+发布有两条路径，按场景选：
+
+| 方式 | 入口 | 适合场景 |
+|---|---|---|
+| **CI 发布** | Actions → Run workflow，填 `release_tag` | 编译完顺手发版，不用本地环境 |
+| **本地脚本** | `sh scripts/release.sh v1.0.0` | 需要先演练（`--dry-run`）、自定义说明、跳过编译 |
+
+两者都**不会**因为推 tag 而自动触发 —— tag 推送不触发任何 workflow。
+
+### 为什么不用「推 tag 自动发布」
+
+早期做法是「推一个 tag → CI 自动构建 → 自动发布」。问题：
 
 | 问题 | 说明 |
 |---|---|
@@ -12,7 +23,7 @@
 | 耦合 | 想只发个版本，却要先跑完整个流水线 |
 | 难以本地验证 | 发布前无法完整演练，只能推上去看结果 |
 
-现在改为：**tag 推送不再触发 CI**，发布由 `scripts/release.sh` 在本地一条命令完成。
+现在 tag 只作为**发布结果的产物**（由发布流程创建），不再作为触发器。
 
 ```
 sh scripts/release.sh v1.0.0
@@ -25,7 +36,36 @@ sh scripts/release.sh v1.0.0
         └─ 6. 创建 GitHub Release 并上传产物
 ```
 
-## 二、基本用法
+## 二、CI 发布（Actions 页面）
+
+1. 打开 Actions → `构建 smswebhook` → **Run workflow**
+2. 填写：
+
+| 输入 | 必填 | 说明 |
+|---|---|---|
+| `release_tag` | 否 | 版本号如 `v1.0.0`。**留空则只编译不发布**；填写则编译成功后创建 Release |
+| `release_notes` | 否 | Release 说明。留空自动生成（含架构、大小、sha256、最近提交） |
+| `release_prerelease` | 否 | 勾选则标记为预发布 |
+| `toolchain` | 否 | 工具链选择，默认最新编译包 |
+
+3. 点 Run。`release` job 只在 `release_tag` 非空时执行。
+
+**流程**：编译 → 校验产物（ARM + soft-float）→ 准备文件 → 生成说明 →
+创建 Release（自动打 tag、上传 `smswebhook-<tag>` 与 `sha256.txt`）。
+
+**前置条件**：仓库 Settings → Actions → General → Workflow permissions
+需要允许 "Read and write permissions"，否则创建 Release 会 403。
+
+**失败常见原因**：
+
+| 现象 | 原因 |
+|---|---|
+| 版本号格式不合法 | 只接受 `v1.0.0` 或 `1.0.0` 形式 |
+| tag 已存在 | 本地或远程已有同名 tag，换一个版本号 |
+| 403 Resource not accessible | workflow 权限不足，见上 |
+| 产物校验失败 | 编译产物不是 ARM 或不是 soft-float ABI |
+
+## 三、本地脚本发布
 
 ```sh
 # 发布 v1.0.0（用保底工具链编译）
@@ -47,7 +87,7 @@ sh scripts/release.sh v1.0.0 --notes "本次修复飞书重复推送问题"
 sh scripts/release.sh v1.0.0 --notes-file CHANGELOG.md
 ```
 
-## 三、选项
+### 3.1 选项
 
 | 选项 | 说明 |
 |---|---|
@@ -60,7 +100,7 @@ sh scripts/release.sh v1.0.0 --notes-file CHANGELOG.md
 | `--no-push` | 只本地产出（打本地 tag），不创建远程 tag 与 Release |
 | `--dry-run` | 演练，打印将要执行的操作，不做任何写操作 |
 
-## 四、认证
+### 3.2 认证
 
 创建 Release 需要 GitHub API 认证。脚本按顺序查找：
 
@@ -83,7 +123,7 @@ setx GH_TOKEN "ghp_xxxxxxxx"
 
 Token 需要的权限：`contents: write`（创建 Release 与上传资产）。
 
-## 五、产物
+## 四、产物
 
 发布两个文件：
 
@@ -94,7 +134,7 @@ Token 需要的权限：`contents: write`（创建 Release 与上传资产）。
 
 Release 说明默认自动生成，包含架构信息、产物大小、sha256 与最近提交记录。
 
-## 六、前置条件与安全约束
+## 五、前置条件与安全约束
 
 脚本会在动手前检查，任一项不满足就退出：
 
@@ -115,7 +155,7 @@ sh scripts/release.sh v1.0.0 --dry-run
 
 确认输出符合预期后再实际执行。
 
-## 七、撤销发布
+## 六、撤销发布
 
 如果发布错了：
 
@@ -128,15 +168,17 @@ git push origin :refs/tags/v1.0.0
 git tag -d v1.0.0
 ```
 
-## 八、与 CI 的分工
+## 七、分工总览
 
 | 环节 | 由谁负责 |
 |---|---|
-| 日常提交的编译验证 | CI（push 触发，用仓库保底工具链） |
-| 工具链重建 | CI 手动触发 `regen_toolchain`（产出 artifact，不推送仓库） |
-| 发布 Release | 本地 `scripts/release.sh` |
+| 日常提交的编译验证 | `build.yml`（push 触发，默认用最新工具链） |
+| 工具链重建 | `toolchain.yml`（手动触发，编完自动提交回仓库） |
+| 发布 Release | 二选一：`build.yml` 填 `release_tag`，或本地 `scripts/release.sh` |
 
-## 九、常见问题
+发布本身**不由 tag 推送触发**。tag 是发布流程的产物，不是触发器。
+
+## 八、常见问题
 
 ### Q1：为什么不能在 CI 里发布？
 

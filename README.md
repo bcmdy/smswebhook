@@ -18,7 +18,7 @@
 | 回归测试 | ✅ `scripts/test_response_buffer.sh`（含飞书 1301 B 响应头场景） |
 | 工具链 | ✅ `toolchain.tar.gz` 已入库（4 MB 精简包，开箱即用） |
 | CI | ✅ `.github/workflows/build.yml`（宿主机测试 + ARM 交叉编译） |
-| 发布 | ✅ `scripts/release.sh`（编译 + 打 tag + 创建 Release） |
+| 发布 | ✅ CI 填 `release_tag` 输入，或本地 `scripts/release.sh` |
 
 ## 目标设备
 
@@ -93,17 +93,18 @@ sh build.sh --toolchain build arm
 
 ## 发布 Release
 
-发布由本地脚本完成，**tag 推送不会触发 CI**：
+两种方式，**推 tag 本身不会触发任何 workflow**：
+
+**方式一：CI（不用本地环境）**
+
+Actions → `构建 smswebhook` → Run workflow → 填 `release_tag`（如 `v1.0.0`）。
+留空则只编译不发布；填写则编译成功后自动创建 Release。
+
+**方式二：本地脚本（可先演练）**
 
 ```sh
-# 编译 + 打 tag + 创建 Release（一条命令）
-sh scripts/release.sh v1.0.0
-
-# 演练，不做任何写操作
-sh scripts/release.sh v1.0.0 --dry-run
-
-# 指定工具链 / 预发布
-sh scripts/release.sh v1.0.1 --toolchain latest
+sh scripts/release.sh v1.0.0          # 编译 + 打 tag + 创建 Release
+sh scripts/release.sh v1.0.0 --dry-run  # 演练，不做任何写操作
 sh scripts/release.sh v1.1.0-rc1 --prerelease
 ```
 

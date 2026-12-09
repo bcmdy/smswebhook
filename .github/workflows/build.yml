@@ -12,10 +12,14 @@ name: 构建 smswebhook
 #   · 默认用 toolchains/ 里最新编译的包；没有则回退保底包 toolchain.tar.gz
 #   · 手动触发时可用 toolchain 输入指定：baseline（强制保底包）或具体文件名
 #
-# 发布 Release 不在 CI 里做，改由本地 scripts/release.sh 完成。
+# 发布 Release：
+#   · 默认不发布，只编译（push / PR 的日常验证）
+#   · 手动触发时填写 release_tag（如 v1.0.0）才会在编译成功后创建 Release
+#   · 也可在本地跑 scripts/release.sh 发布（支持 dry-run 演练、自定义说明）
+#     两条路径并存：CI 发布适合"编译完顺手发版"，本地脚本适合需要先演练的场合
 on:
   push:
-    # 只对分支推送自动编译；tag 不触发（发布由本地脚本负责）
+    # 只对分支推送自动编译；tag 不触发（发布走 release_tag 输入或本地脚本）
     branches: ['**']
   pull_request:
   workflow_dispatch:
@@ -24,6 +28,23 @@ on:
         description: '工具链：default（最新编译的包，无则保底包）/ baseline（强制保底包）/ 具体文件名'
         type: string
         default: 'default'
+      release_tag:
+        description: >-
+          发布版本号，如 v1.0.0。填写则编译成功后创建 GitHub Release
+          （自动打 tag、上传产物与 sha256）；留空则只编译不发布。
+          注意：版本号不能与已有 tag 重复。
+        type: string
+        default: ''
+      release_notes:
+        description: >-
+          Release 说明（可选）。留空则自动生成，包含架构信息、产物大小、
+          sha256 与最近提交记录。
+        type: string
+        default: ''
+      release_prerelease:
+        description: '勾选则标记为预发布（Pre-release）'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.ref }}
@@ -235,3 +256,159 @@ jobs:
             cross-build.log
             toolchain-sha256.txt
           if-no-files-found: error
+
+  # ---------------------------------------------------------------- 发布发布 --
+  # 仅当手动触发并填写了 release_tag 时执行。日常 push/PR 不会进入。
+  release:
+    name: 发布 Release
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.release_tag != ''
+    needs: [arm-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write      # 创建 Release 与上传资产需要
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史来生成"最近变更"
+
+      - name: 校验版本号
+        id: ver
+        run: |
+          set -euxo pipefail
+          TAG="${{ inputs.release_tag }}"
+          # 允许 v1.0.0 或 1.0.0，统一补上 v 前缀
+          case "$TAG" in
+          v*) : ;;
+          [0-9]*) TAG="v$TAG" ;;
+          *)
+            echo "::error::版本号格式不合法: $TAG（应为 v1.0.0 或 1.0.0）"
+            exit 1
+            ;;
+          esac
+          echo "规范化后的版本号: $TAG"
+
+          # 本地 tag 冲突检查
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::本地已存在 tag $TAG，请换一个版本号"
+            exit 1
+          fi
+          # 远程 tag 冲突检查
+          if git ls-remote --tags origin "$TAG" 2>/dev/null | grep -q .; then
+            echo "::error::远程已存在 tag $TAG，请换一个版本号"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: smswebhook-arm
+          path: dist
+
+      - name: 校验产物
+        run: |
+          set -euxo pipefail
+          test -f dist/smswebhook
+          file dist/smswebhook
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends file gcc-arm-linux-gnueabi
+          READELF=arm-linux-gnueabi-readelf
+          HDR=$("$READELF" -h dist/smswebhook)
+          printf '%s\n' "$HDR"
+          case "$HDR" in
+          *Machine:*ARM*) echo "OK: Machine ARM" ;;
+          *) echo "::error::产物不是 ARM"; exit 1 ;;
+          esac
+          FLAGS=$(printf '%s\n' "$HDR" | sed -n 's/.*Flags: *//p' | head -1)
+          case "$FLAGS" in
+          *soft-float*) echo "OK: soft-float ABI" ;;
+          *) echo "::error::ABI 不是 soft-float: $FLAGS"; exit 1 ;;
+          esac
+          SIZE=$(stat -c%s dist/smswebhook)
+          echo "产物大小: $SIZE 字节"
+          test "$SIZE" -ge 300000
+
+      - name: 准备发布文件
+        run: |
+          set -euxo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          cp -f dist/smswebhook "dist/smswebhook-$TAG"
+          # sha256 里只写文件名（不带 dist/ 前缀），这样用户下载后
+          # 在同一目录执行 `sha256sum -c sha256.txt` 能直接通过
+          {
+            ( cd dist && sha256sum "smswebhook-$TAG" )
+            if [ -f dist/sha256.txt ]; then
+              echo "# 原始产物与工具链指纹"
+              cat dist/sha256.txt
+            fi
+          } > dist/sha256.txt.new
+          mv -f dist/sha256.txt.new dist/sha256.txt
+          ls -l dist
+          cat dist/sha256.txt
+
+      - name: 生成 Release 说明
+        id: notes
+        run: |
+          set -euxo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          NOTES_IN="${{ inputs.release_notes }}"
+          OUT="$RUNNER_TEMP/release-notes.md"
+
+          if [ -n "$NOTES_IN" ]; then
+            # 用户自定义说明：保留原样，追加产物信息
+            {
+              printf '%s\n\n' "$NOTES_IN"
+              printf '### 产物\n\n'
+            } > "$OUT"
+          else
+            {
+              printf '## smswebhook %s\n\n' "$TAG"
+              printf '### 产物\n\n'
+            } > "$OUT"
+          fi
+
+          SIZE=$(stat -c%s "dist/smswebhook-$TAG")
+          SHA=$(sha256sum "dist/smswebhook-$TAG" | awk '{print $1}')
+          {
+            printf '| 文件 | 说明 |\n|---|---|\n'
+            printf '| `smswebhook-%s` | ARM32 静态二进制，刷入设备用 |\n' "$TAG"
+            printf '| `sha256.txt` | 产物与工具链指纹 |\n\n'
+            printf -- '- 架构: ARMv7-A / soft-float ABI / uClibc\n'
+            printf -- '- 链接: 静态（无 PT_INTERP）\n'
+            printf -- '- 大小: %s 字节\n' "$SIZE"
+            printf -- '- sha256: `%s`\n\n' "$SHA"
+            printf '### 最近变更\n\n'
+            printf '```\n'
+            git log --oneline -10
+            printf '```\n'
+          } >> "$OUT"
+
+          echo "说明文件内容："
+          cat "$OUT"
+          echo "notes_file=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }}
+          body_path: ${{ steps.notes.outputs.notes_file }}
+          prerelease: ${{ inputs.release_prerelease }}
+          draft: false
+          files: |
+            dist/smswebhook-${{ steps.ver.outputs.tag }}
+            dist/sha256.txt
+          fail_on_unmatched_files: true
+          # 用默认 GITHUB_TOKEN（job 已声明 contents: write）
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 输出发布结果
+        run: |
+          set -euxo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          echo "已发布: $TAG"
+          echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
