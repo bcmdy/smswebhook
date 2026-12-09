@@ -10,8 +10,9 @@
 #   all          两者都编
 #
 # 工具链选择（--toolchain）:
-#   default      用仓库保底包 toolchain.tar.gz（默认）
-#   latest       用 toolchains/ 里最新的版本化包；没有则回退保底包
+#   default      用 toolchains/ 里最新的版本化包；没有则回退保底包（默认）
+#   baseline     强制用仓库保底包 toolchain.tar.gz
+#   latest       同上 default（保留该别名）
 #   <文件名>      用 toolchains/ 里指定包，支持前缀匹配（如 tc-gcc14.4.0）
 #   build        调 scripts/build-toolchain.sh 现场编译（约 1 小时，编完自动推送）
 #   <路径>        用任意本地包（含 / 时按路径处理）
@@ -54,8 +55,9 @@ usage() {
   all              两者都编
 
 工具链选择:
-  --toolchain default        用仓库保底包 toolchain.tar.gz（默认）
-  --toolchain latest         用 toolchains/ 里最新的版本化包
+  --toolchain default        用 toolchains/ 里最新的版本化包，无则保底包（默认）
+  --toolchain baseline       强制用仓库保底包 toolchain.tar.gz
+  --toolchain latest         同 default（别名）
   --toolchain <文件名>        用指定版本化包，支持前缀匹配
   --toolchain build          现场编译工具链（约 1 小时，编完自动推送）
   --toolchain <路径>          用任意本地包
@@ -77,8 +79,9 @@ usage() {
   · toolchains/tc-gcc*.tar.gz 编译产物，最多保留 3 份
 
 示例:
-  sh build.sh                                      # 用保底包编译
-  sh build.sh --toolchain latest arm               # 用最新编译的工具链
+  sh build.sh                                      # 用最新工具链（无则保底包）
+  sh build.sh --toolchain baseline arm             # 强制用保底包
+  sh build.sh --toolchain tc-gcc14.4.0 arm         # 指定版本
   sh build.sh --toolchain build arm                # 现场编工具链再用它编译
   sh build.sh --toolchain list                     # 看看有哪些可用
   sh build.sh --toolchain tc-gcc14.4.0 arm         # 按前缀选
@@ -89,7 +92,7 @@ list_toolchains() {
 	echo "可用的工具链："
 	echo
 	if [ -f "$BASELINE_PKG" ]; then
-		echo "  [保底] toolchain.tar.gz  ($(du -h "$BASELINE_PKG" | cut -f1))"
+		echo "  [保底] toolchain.tar.gz  ($(du -h "$BASELINE_PKG" | cut -f1))  ← --toolchain baseline"
 	else
 		echo "  [保底] toolchain.tar.gz  (缺失!)"
 	fi
@@ -172,12 +175,29 @@ done
 resolve_toolchain() {
 	case "$TOOLCHAIN" in
 	default)
+		# 默认用「最新编译的版本化包」，没有则回退保底包。
+		# 这样 CI 与本地都会自动用上最新工具链，保底包只在无版本包时兜底。
+		echo "== 工具链：默认（最新的版本化包，无则保底包）=="
+		if [ -d "$TC_LIST_DIR" ] && ls "$TC_LIST_DIR"/*.tar.gz >/dev/null 2>&1; then
+			SELECTED_PKG=$(ls -1t "$TC_LIST_DIR"/*.tar.gz | head -1)
+			echo "   选中: $(basename "$SELECTED_PKG")"
+		else
+			[ -f "$BASELINE_PKG" ] || {
+				echo "既无版本化包也无保底包: $BASELINE_PKG" >&2
+				exit 1
+			}
+			echo "   toolchains/ 下没有版本化包，回退到保底包"
+			SELECTED_PKG="$BASELINE_PKG"
+		fi
+		;;
+	baseline)
+		echo "== 工具链：强制使用保底包 =="
 		SELECTED_PKG="$BASELINE_PKG"
-		echo "== 工具链：仓库保底包 =="
 		if [ ! -f "$SELECTED_PKG" ]; then
 			echo "缺少保底包: $SELECTED_PKG" >&2
 			exit 1
 		fi
+		echo "   选中: $(basename "$SELECTED_PKG")"
 		;;
 	latest)
 		echo "== 工具链：最新的版本化包 =="
@@ -244,17 +264,31 @@ resolve_toolchain() {
 			SELECTED_PKG=$TOOLCHAIN
 			;;
 		*)
-			# 在 toolchains/ 里按前缀匹配
+			# 按名称匹配。查找顺序：
+			#   1. 仓库根目录（保底包 toolchain.tar.gz 在这里）
+			#   2. toolchains/ 下的版本化包
+			# 这样 `--toolchain toolchain.tar.gz` 与
+			# `--toolchain tc-gcc14.4.0-...` 都能用。
 			echo "== 工具链：按名称匹配 =="
-			if [ ! -d "$TC_LIST_DIR" ]; then
-				echo "目录不存在: $TC_LIST_DIR" >&2
-				exit 1
+			MATCHES=""
+			if [ -f "$ROOT/$TOOLCHAIN" ]; then
+				MATCHES="$ROOT/$TOOLCHAIN"
+			elif [ -d "$ROOT/toolchain" ] && [ -f "$ROOT/toolchain/$TOOLCHAIN" ]; then
+				MATCHES="$ROOT/toolchain/$TOOLCHAIN"
+			else
+				if [ -d "$TC_LIST_DIR" ]; then
+					MATCHES=$(ls -1 "$TC_LIST_DIR"/*.tar.gz 2>/dev/null | grep -F "$TOOLCHAIN" || true)
+				fi
+				# 也允许带 .tar.gz 后缀的完整名在根目录
+				if [ -z "$MATCHES" ] && [ -f "$ROOT/$TOOLCHAIN.tar.gz" ]; then
+					MATCHES="$ROOT/$TOOLCHAIN.tar.gz"
+				fi
 			fi
-			MATCHES=$(ls -1 "$TC_LIST_DIR"/*.tar.gz 2>/dev/null | grep -F "$TOOLCHAIN" || true)
 			if [ -z "$MATCHES" ]; then
 				echo "未找到匹配的工具链包: $TOOLCHAIN" >&2
 				echo "可用列表：" >&2
-				ls -1 "$TC_LIST_DIR"/*.tar.gz 2>/dev/null >&2 || echo "  (空)" >&2
+				[ -f "$BASELINE_PKG" ] && echo "  保底包: toolchain.tar.gz" >&2
+				ls -1 "$TC_LIST_DIR"/*.tar.gz 2>/dev/null >&2 || echo "  toolchains/: (空)" >&2
 				exit 1
 			fi
 			MATCH_COUNT=$(printf '%s\n' "$MATCHES" | wc -l)
@@ -264,7 +298,7 @@ resolve_toolchain() {
 				exit 1
 			fi
 			SELECTED_PKG=$MATCHES
-			echo "   选中: $(basename "$SELECTED_PKG")"
+			echo "   选中: $SELECTED_PKG"
 			;;
 		esac
 		if [ ! -f "$SELECTED_PKG" ]; then
@@ -272,6 +306,12 @@ resolve_toolchain() {
 			exit 1
 		fi
 		;;
+	esac
+
+	# 统一转绝对路径：后续会 cd 到别处解压，相对路径会失效
+	case "$SELECTED_PKG" in
+	/*) : ;;
+	*) SELECTED_PKG="$ROOT/$SELECTED_PKG" ;;
 	esac
 }
 

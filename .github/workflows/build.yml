@@ -1,48 +1,36 @@
 name: 构建 smswebhook
 
-# 目标设备是 ARMv7-A / soft-float / uClibc。
+# 日常编译流水线。工具链编译已独立到 .github/workflows/toolchain.yml。
 #
-# 流水线结构（串行依赖，保证「用哪个工具链编译」是明确的）：
+# 流水线结构：
+#   host-test ──────────────────┐  (独立，快速失败)
+#                               │
+#   arm-build                   │
+#   (用仓库里的工具链编译)         │
 #
-#   host-test ───────────────────────────────┐  (独立，快速失败)
-#                                            │
-#   toolchain ──> arm-build ──> release      │
-#   (准备工具链)    (用它编译)     (打 tag 时)
+# 工具链选择：
+#   · 默认用 toolchains/ 里最新编译的包；没有则回退保底包 toolchain.tar.gz
+#   · 手动触发时可用 toolchain 输入指定：baseline（强制保底包）或具体文件名
 #
-# toolchain job 有两种来源，由手动触发时的 regen_toolchain 开关决定：
-#   · 不勾选：直接用仓库内 toolchain.tar.gz（秒级，日常构建）
-#   · 勾选：  从 Buildroot 源码现编（约 40~90 分钟）
-# 两种情况下 arm-build 都通过 artifact 拿到 toolchain job 产出的包再编译，
-# 这样「本次构建用的是哪个工具链」始终明确、可追溯。
+# 发布 Release 不在 CI 里做，改由本地 scripts/release.sh 完成。
 on:
   push:
-    # 只对分支推送自动编译。tag 不再触发生成物构建——
-    # 发布 Release 改由 scripts/release.sh 在本地完成（会先编译再发布），
-    # 避免"推 tag 就触发整套 CI"这种不可控行为。
-    # 同样不要写 tags-ignore，这里只列 branches，tag 自然不匹配。
+    # 只对分支推送自动编译；tag 不触发（发布由本地脚本负责）
     branches: ['**']
   pull_request:
   workflow_dispatch:
     inputs:
-      regen_toolchain:
-        description: '从 Buildroot 源码重新编译工具链（约 40~90 分钟）'
-        type: boolean
-        default: false
+      toolchain:
+        description: '工具链：default（最新编译的包，无则保底包）/ baseline（强制保底包）/ 具体文件名'
+        type: string
+        default: 'default'
 
 concurrency:
-  # 重建工具链要跑 40~90 分钟，若和普通构建共用并发组，
-  # 期间任何一次 push 或手动触发都会把它取消掉，白费一小时。
-  # 因此按「是否重建工具链」分到不同的并发组：
-  #   · 重建工具链：独立组，且 cancel-in-progress=false，不会被别人取消
-  #   · 普通构建：同分支共用一组，保留取消旧运行以节省资源
-  group: build-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' && inputs.regen_toolchain) && 'regen' || 'normal' }}
-  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.regen_toolchain) }}
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-
-env:
-  BUILDROOT_VERSION: '2026.08.2'
 
 jobs:
   # ------------------------------------------------------------ 宿主机回归测试 --
@@ -90,37 +78,77 @@ jobs:
             regression.log
           if-no-files-found: warn
 
-  # ---------------------------------------------------------------- 准备工具链 --
-  # 产出唯一的 toolchain.tar.gz artifact，供下游 arm-build 使用。
-  toolchain:
-    name: 准备工具链
+  # -------------------------------------------------------- ARM/uClibc 交叉编译 --
+  arm-build:
+    name: ARM/uClibc 交叉编译
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 40
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      # ---- 路径 A：从仓库内已有的精简包取用（日常构建）----
-      - name: 校验仓库内 toolchain.tar.gz
-        if: github.event_name != 'workflow_dispatch' || !inputs.regen_toolchain
+      - name: 选定工具链
+        id: tc
         run: |
           set -euxo pipefail
-          test -f toolchain.tar.gz
-          ls -lh toolchain.tar.gz
-          SIZE=$(stat -c%s toolchain.tar.gz)
+          # 选择逻辑统一交给 build.sh（本地与 CI 共用同一套规则，避免两处实现漂移）。
+          # 这里只把用户输入规范化，并解析出实际会用的包，便于后续校验与展示。
+          WANT="${{ inputs.toolchain }}"
+          if [ -z "$WANT" ]; then
+            WANT=default
+          fi
+          echo "请求的工具链: $WANT"
+
+          case "$WANT" in
+          default|latest)
+            if ls -1 toolchains/*.tar.gz >/dev/null 2>&1; then
+              PKG=$(ls -1t toolchains/*.tar.gz | head -1)
+              echo "默认使用最新版本化包"
+            else
+              PKG=toolchain.tar.gz
+              echo "toolchains/ 为空，回退保底包"
+            fi
+            ;;
+          baseline)
+            PKG=toolchain.tar.gz
+            ;;
+          *)
+            if [ -f "$WANT" ]; then
+              PKG=$WANT
+            elif [ -f "toolchains/$WANT" ]; then
+              PKG="toolchains/$WANT"
+            else
+              PKG=$(ls -1 toolchains/*"$WANT"* 2>/dev/null | head -1 || true)
+            fi
+            if [ -z "$PKG" ]; then
+              echo "::error::找不到工具链包: $WANT"
+              echo "可用："
+              ls -1 toolchains/*.tar.gz 2>/dev/null || echo "  (toolchains/ 为空)"
+              echo "  保底包 toolchain.tar.gz"
+              exit 1
+            fi
+            ;;
+          esac
+
+          test -f "$PKG" || { echo "::error::工具链包不存在: $PKG"; exit 1; }
+          echo "实际使用: $PKG"
+          echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
+
+      - name: 校验工具链包
+        run: |
+          set -euxo pipefail
+          PKG="${{ steps.tc.outputs.pkg }}"
+          ls -lh "$PKG"
+          SIZE=$(stat -c%s "$PKG")
           if [ "$SIZE" -lt 1000000 ]; then
-            echo "::error::toolchain.tar.gz 仅 $SIZE 字节，疑似损坏或被占位文件替换"
+            echo "::error::$PKG 仅 $SIZE 字节，疑似损坏"
             exit 1
           fi
-          tar tzf toolchain.tar.gz >/dev/null
-          # 注意两点：
-          # 1) 不要用 `tar tzf ... | grep -q`：pipefail 下 grep -q 匹配到就退出，
-          #    上游 tar 会收到 SIGPIPE 返回非零，整条管道被判失败（实测会误报）。
-          # 2) case 的 `*` 可以跨行匹配，但模式必须带结尾 `*`，否则等于要求
-          #    整个多行列表以该路径结尾——那是错的（grep 的 `$` 是行尾，
-          #    case 没有这个语义）。这里统一写成 `*路径*`。
-          LIST=$(tar tzf toolchain.tar.gz)
-          COUNT=$(tar tzf toolchain.tar.gz | wc -l)
+          tar tzf "$PKG" >/dev/null
+          # 避免 `tar tzf ... | grep -q`：pipefail 下 grep -q 提前退出会让
+          # tar 收到 SIGPIPE 返回非零，整条管道被判失败
+          LIST=$(tar tzf "$PKG")
+          COUNT=$(tar tzf "$PKG" | wc -l)
           echo "包内文件数: $COUNT"
           case "$LIST" in
           *arm-buildroot-linux-uclibcgnueabi-gcc*)
@@ -134,147 +162,7 @@ jobs:
           *)
             echo "::error::包内缺少 sysroot/usr/lib/libc.a"; exit 1 ;;
           esac
-
-      # ---- 路径 B：从 Buildroot 源码现编（勾选 regen_toolchain）----
-      - name: 安装 Buildroot 依赖
-        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bison flex bc libncurses-dev \
-            python3 perl cpio rsync unzip file wget ca-certificates
-          gcc --version | head -1
-          bison --version | head -1
-
-      - name: 缓存 Buildroot 下载与构建
-        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
-        uses: actions/cache@v4
-        with:
-          # 工具链编译很慢，源码下载与已编目标文件可缓存，显著缩短重建时间。
-          # 注意：不要把源码树本身的路径放进缓存。actions/cache 恢复时会
-          # 连带创建父目录，曾导致 .buildroot/buildroot-<ver>/ 变成只有
-          # output/ 的空壳目录，脚本误判为"已有源码"而跳过下载，
-          # make 报 "No rule to make target 'olddefconfig'"。
-          # 因此 output/ 缓存到独立目录，由脚本在编译前软链/复制回去。
-          path: |
-            .buildroot-cache/dl
-            .buildroot-cache/output
-          key: buildroot-tc-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
-          restore-keys: |
-            buildroot-tc-${{ env.BUILDROOT_VERSION }}-
-
-      - name: 从 Buildroot 源码编译工具链
-        if: github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
-        run: |
-          set -euxo pipefail
-          chmod +x scripts/build-toolchain.sh
-          # 把缓存的下载/输出目录接到 Buildroot 期望的位置。
-          # dl 是源码包缓存；output 是上次编译产物（含各包 .stamp_*），
-          # 有它才能跳过已编译的包。
-          mkdir -p .buildroot
-          if [ -d .buildroot-cache/dl ]; then
-            rm -rf .buildroot/dl
-            ln -s "$PWD/.buildroot-cache/dl" .buildroot/dl
-          fi
-          # CI 里不推送仓库（避免 CI 反复提交），只生成版本化包。
-          # --no-push 让脚本跳过 git 操作；--no-prune 保留本次全部产出，
-          # 具体留哪些由人工决定（CI 产物仅用于本次流水线）。
-          sh scripts/build-toolchain.sh \
-            --version "$BUILDROOT_VERSION" \
-            --no-push --no-prune \
-            2>&1 | tee toolchain-build.log
-          # 版本化包在 toolchains/ 下，取最新的一份
-          NEWEST=$(ls -1t toolchains/*.tar.gz | head -1)
-          test -n "$NEWEST"
-          echo "本次产出: $NEWEST"
-          # 复制为统一名字，供下游 arm-build 与 artifact 使用
-          cp -f "$NEWEST" toolchain.tar.gz
-          ls -lh toolchain.tar.gz
-          tar tzf toolchain.tar.gz >/dev/null
-
-      - name: 保存 Buildroot 输出缓存
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.regen_toolchain
-        run: |
-          set -eux
-          # 编译完成后把 output/ 与 dl/ 收进缓存目录，供下次 actions/cache 保存
-          mkdir -p .buildroot-cache
-          BR_DIR=".buildroot/buildroot-$BUILDROOT_VERSION"
-          if [ -d "$BR_DIR/output" ]; then
-            rsync -a --delete "$BR_DIR/output/" .buildroot-cache/output/ || \
-              cp -a "$BR_DIR/output/." .buildroot-cache/output/
-          fi
-          if [ -d .buildroot/dl ]; then
-            rsync -a .buildroot/dl/ .buildroot-cache/dl/ || true
-          fi
-          du -sh .buildroot-cache 2>/dev/null || true
-
-      # ---- 两条路径汇合：统一做完整性校验并记录指纹 ----
-      - name: 确认最终工具链包并记录指纹
-        run: |
-          set -euxo pipefail
-          test -f toolchain.tar.gz
-          tar tzf toolchain.tar.gz >/dev/null
-          echo "包内文件数: $(tar tzf toolchain.tar.gz | wc -l)"
-          ls -lh toolchain.tar.gz
-          sha256sum toolchain.tar.gz | tee toolchain-sha256.txt
-
-      - name: 失败时输出日志
-        if: failure()
-        run: |
-          echo "===== toolchain-build.log 尾部 ====="
-          tail -n 120 toolchain-build.log 2>/dev/null || echo "(无，可能走的是仓库包路径)"
-          echo "===== Buildroot 最终 .config 的 ABI 相关项 ====="
-          if [ -f ".buildroot/buildroot-$BUILDROOT_VERSION/.config" ]; then
-            grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)' \
-                 ".buildroot/buildroot-$BUILDROOT_VERSION/.config" || true
-          else
-            echo "(无 .config，说明本次未从源码编译)"
-          fi
-
-      - name: 上传工具链日志
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolchain-build-log
-          path: toolchain-build.log
-          if-no-files-found: warn
-
-      - name: 上传工具链包
-        uses: actions/upload-artifact@v4
-        with:
-          name: toolchain
-          path: |
-            toolchain.tar.gz
-            toolchain-sha256.txt
-          if-no-files-found: error
-
-  # -------------------------------------------------------- ARM/uClibc 交叉编译 --
-  # 明确依赖 toolchain job：始终使用本次流水线产出的工具链，而非仓库里的旧包。
-  arm-build:
-    name: ARM/uClibc 交叉编译
-    needs: [toolchain]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 取得工具链包
-        uses: actions/download-artifact@v4
-        with:
-          name: toolchain
-          path: .
-
-      - name: 校验取到的工具链包
-        run: |
-          set -euxo pipefail
-          # 删掉 checkout 自带的仓库版本，确保用的一定是 toolchain job 产出的
-          test -f toolchain.tar.gz
-          test -f toolchain-sha256.txt
-          sha256sum -c toolchain-sha256.txt
-          ls -lh toolchain.tar.gz
-          tar tzf toolchain.tar.gz >/dev/null
+          sha256sum "$PKG" | tee toolchain-sha256.txt
 
       - name: 安装交叉编译前端
         run: |
@@ -290,9 +178,9 @@ jobs:
       - name: 交叉编译
         run: |
           set -euxo pipefail
-          # 删旧产物，防止构建失败时校验拿旧文件蒙混过关
           rm -rf .build output .toolchain
-          sh build.sh --with-repo-tc arm 2>&1 | tee cross-build.log
+          PKG="${{ steps.tc.outputs.pkg }}"
+          sh build.sh --toolchain "$PKG" arm 2>&1 | tee cross-build.log
 
       - name: 校验 ELF 属性
         run: |
@@ -317,7 +205,6 @@ jobs:
           *soft-float*) echo "OK: soft-float ABI" ;;
           *) echo "::error::期望 soft-float ABI，实际为 $FLAGS"; exit 1 ;;
           esac
-          # 静态链接：不应出现 PT_INTERP
           SEGS=$("$READELF" -l output/smswebhook)
           case "$SEGS" in
           *INTERP*) echo "::error::产物包含 PT_INTERP，不是静态链接"; exit 1 ;;
@@ -346,4 +233,5 @@ jobs:
             output/smswebhook
             output/sha256.txt
             cross-build.log
+            toolchain-sha256.txt
           if-no-files-found: error

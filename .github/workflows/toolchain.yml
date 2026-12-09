@@ -1,0 +1,171 @@
+name: 编译工具链
+
+# 独立的工具链编译 workflow。
+#
+# 与 build.yml 完全分离：
+#   · build.yml        日常编译（用仓库里的工具链包）
+#   · toolchain.yml    仅在需要重建工具链时手动触发（约 40~90 分钟）
+#
+# 编译完成后自动把版本化包提交回仓库（toolchains/ 目录），
+# 这样 build.yml 下次运行就能选到新包。仓库根目录的保底包
+# toolchain.tar.gz 不会被触碰。
+on:
+  workflow_dispatch:
+    inputs:
+      buildroot_version:
+        description: 'Buildroot 版本'
+        type: string
+        default: '2026.08.2'
+      keep:
+        description: '版本化包保留份数'
+        type: string
+        default: '3'
+      commit_result:
+        description: '编译完成后自动提交回仓库'
+        type: boolean
+        default: true
+
+concurrency:
+  # 工具链编译耗时长，独立并发组且不取消，避免被其它运行打断
+  group: toolchain-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write      # 需要写权限才能提交回仓库
+
+jobs:
+  build-toolchain:
+    name: 从源码编译工具链
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          # 需要完整历史以便提交
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 安装 Buildroot 依赖
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex bc libncurses-dev \
+            python3 perl cpio rsync unzip file wget ca-certificates
+          gcc --version | head -1
+          bison --version | head -1
+
+      - name: 缓存 Buildroot 下载与构建
+        uses: actions/cache@v4
+        with:
+          # 注意不要把源码树本身的路径放进缓存：actions/cache 恢复时会
+          # 连带创建父目录，曾导致 buildroot-<ver>/ 变成只有 output/ 的
+          # 空壳目录，脚本误判为"已有源码"而跳过下载。
+          path: |
+            .buildroot-cache/dl
+            .buildroot-cache/output
+          key: buildroot-tc-${{ inputs.buildroot_version }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
+          restore-keys: |
+            buildroot-tc-${{ inputs.buildroot_version }}-
+
+      - name: 从 Buildroot 源码编译工具链
+        run: |
+          set -euxo pipefail
+          chmod +x scripts/build-toolchain.sh scripts/prune-toolchains.sh
+          # 把缓存的下载/输出目录接到 Buildroot 期望的位置
+          mkdir -p .buildroot
+          if [ -d .buildroot-cache/dl ]; then
+            rm -rf .buildroot/dl
+            ln -s "$PWD/.buildroot-cache/dl" .buildroot/dl
+          fi
+          # --no-push：脚本内不自行 git 提交，改为 workflow 步骤统一处理，
+          #            这样提交逻辑与权限控制都在 CI 配置里，便于审计。
+          sh scripts/build-toolchain.sh \
+            --version "${{ inputs.buildroot_version }}" \
+            --keep "${{ inputs.keep }}" \
+            --no-push \
+            2>&1 | tee toolchain-build.log
+          # 记录本次产出
+          NEWEST=$(ls -1t toolchains/*.tar.gz | head -1)
+          test -n "$NEWEST"
+          echo "TOOLCHAIN_PKG=$NEWEST" >> "$GITHUB_ENV"
+          echo "本次产出: $NEWEST"
+          ls -lh "$NEWEST"
+          sha256sum "$NEWEST" | tee toolchain-sha256.txt
+
+      - name: 保存 Buildroot 输出缓存
+        if: always()
+        run: |
+          set -eux
+          mkdir -p .buildroot-cache
+          BR_DIR=".buildroot/buildroot-${{ inputs.buildroot_version }}"
+          if [ -d "$BR_DIR/output" ]; then
+            rsync -a --delete "$BR_DIR/output/" .buildroot-cache/output/ || \
+              cp -a "$BR_DIR/output/." .buildroot-cache/output/
+          fi
+          if [ -d .buildroot/dl ]; then
+            rsync -a .buildroot/dl/ .buildroot-cache/dl/ || true
+          fi
+          du -sh .buildroot-cache 2>/dev/null || true
+
+      - name: 失败时输出日志
+        if: failure()
+        run: |
+          echo "===== toolchain-build.log 尾部 ====="
+          tail -n 150 toolchain-build.log 2>/dev/null || echo "(空)"
+          echo "===== Buildroot 最终 .config 的 ABI 相关项 ====="
+          CFG=".buildroot/buildroot-${{ inputs.buildroot_version }}/.config"
+          if [ -f "$CFG" ]; then
+            grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)' \
+                 "$CFG" || true
+          else
+            echo "(无 .config)"
+          fi
+
+      - name: 提交工具链包回仓库
+        if: success() && inputs.commit_result
+        run: |
+          set -euxo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 只提交 toolchains/ 目录，绝不触碰保底包或其它文件
+          git add -- toolchains/
+          if git diff --cached --quiet -- toolchains/; then
+            echo "toolchains/ 无变化，跳过提交"
+          else
+            PKG=$(basename "$TOOLCHAIN_PKG")
+            SHA=$(sha256sum "$TOOLCHAIN_PKG" | awk '{print $1}')
+            # 多行提交信息写到文件再 -F，避免 YAML 块内缩进问题
+            {
+              echo "新增工具链包 $PKG"
+              echo ""
+              echo "- Buildroot ${{ inputs.buildroot_version }}"
+              echo "- sha256: $SHA"
+              echo "- 保留上限 ${{ inputs.keep }} 份，已自动清理更旧版本"
+              echo ""
+              echo "保底包 toolchain.tar.gz 未改动。"
+            } > /tmp/commit-msg.txt
+            git commit -F /tmp/commit-msg.txt
+            git push
+            echo "已提交并推送: $PKG"
+          fi
+
+      - name: 上传工具链包 artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-pkg
+          path: |
+            toolchains/*.tar.gz
+            toolchains/manifest.txt
+            toolchain-sha256.txt
+          if-no-files-found: error
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-build-log
+          path: toolchain-build.log
+          if-no-files-found: warn

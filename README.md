@@ -58,9 +58,11 @@ sh scripts/test_response_buffer.sh output/smswebhook-host
 | **保底包** | `toolchain.tar.gz` | 开箱可用，**永不删除** |
 | **版本化包** | `toolchains/tc-gcc*.tar.gz` | 从源码新编，最多保留 3 份 |
 
+默认用最新的版本化包；没有时回退保底包。
+
 ```sh
-sh build.sh arm                              # 用保底包（默认）
-sh build.sh --toolchain latest arm           # 用最新的版本化包
+sh build.sh arm                              # 默认：最新编译的包，无则保底包
+sh build.sh --toolchain baseline arm         # 强制用保底包
 sh build.sh --toolchain tc-gcc14.4.0 arm     # 按名字前缀选
 sh build.sh --toolchain build arm            # 现场编译工具链再用它编译
 sh build.sh --toolchain list                 # 看有哪些可用

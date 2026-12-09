@@ -44,6 +44,9 @@ toolchains/
   manifest.txt                       清单
   tc-gcc14.4.0-20261209-101530.tar.gz
   tc-gcc14.4.0-20261208-183000.tar.gz
+.github/workflows/
+  toolchain.yml                      工具链编译（手动触发，编完提交回仓库）
+  build.yml                          日常构建（用仓库里的工具链）
 scripts/
   build-toolchain.sh                 编译工具链 + 打包 + 清单 + 清理 + 推送
   prune-toolchains.sh                清理旧版本化包
@@ -111,13 +114,13 @@ git commit -- "$TC_LIST_DIR"     # 只提交该目录
 ## 五、编译程序时选择工具链
 
 ```sh
-# 用保底包（默认）
+# 默认：用最新编译的版本化包；没有则回退保底包
 sh build.sh arm
 
-# 用最新的版本化包；没有则回退保底包
-sh build.sh --toolchain latest arm
+# 强制用保底包
+sh build.sh --toolchain baseline arm
 
-# 按名字前缀选
+# 按名字前缀选（先在仓库根目录找，再在 toolchains/ 匹配）
 sh build.sh --toolchain tc-gcc14.4.0 arm
 
 # 现场编译工具链再用它编译（约 1 小时，编完自动推送）
@@ -129,6 +132,19 @@ sh build.sh --toolchain /path/to/xxx.tar.gz arm
 # 看有哪些可用
 sh build.sh --toolchain list
 ```
+
+| 选项 | 行为 |
+|---|---|
+| `--toolchain default`（默认） | 用 `toolchains/` 里**最新编译的版本化包**；没有则回退保底包 |
+| `--toolchain baseline` | **强制**用保底包 `toolchain.tar.gz` |
+| `--toolchain latest` | 同 `default`（别名） |
+| `--toolchain <文件名或前缀>` | 用指定的包，先在仓库根目录找，再在 `toolchains/` 按前缀匹配 |
+| `--toolchain build` | 调 `scripts/build-toolchain.sh` 现场编译，编完自动推送，再用它编程序 |
+| `--toolchain /path/to/x.tar.gz` | 用任意本地包（路径含 `/` 时按路径处理） |
+
+> **默认值说明**：默认用最新编译的包，意味着工具链一旦重建并被 CI 提交回仓库，
+> 后续所有构建会自动用上新版本。保底包只在 `toolchains/` 为空时兜底；
+> 需要强制使用它时加 `--toolchain baseline`。
 
 其它相关选项：
 
@@ -165,22 +181,42 @@ TC_KEEP=2 sh scripts/prune-toolchains.sh
 
 ## 七、CI 中的使用
 
-`.github/workflows/build.yml` 的 `toolchain` job：
+工具链与日常构建拆成两个独立 workflow：
+
+| 文件 | 职责 | 触发 |
+|---|---|---|
+| `.github/workflows/toolchain.yml` | 从源码编译工具链，编完自动提交回仓库 | 仅手动 |
+| `.github/workflows/build.yml` | 宿主机测试 + ARM 交叉编译 | push / PR / 手动 |
+
+### 7.1 toolchain.yml
+
+手动触发时可设：
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `buildroot_version` | `2026.08.2` | Buildroot 版本 |
+| `keep` | `3` | 版本化包保留份数 |
+| `commit_result` | `true` | 编完是否自动提交回仓库 |
+
+编译成功后 workflow 会 `git add toolchains/` 并推送，因此**下次 build.yml
+运行会自动用上最新工具链**（默认选择最新版本化包）。
+`permissions.contents: write` 用于此用途。
+
+脚本本身用 `--no-push` 调用——提交动作交给 workflow 步骤统一处理，
+这样提交逻辑与权限都在 CI 配置里，便于审计。
+
+### 7.2 build.yml
 
 | 触发方式 | 行为 |
 |---|---|
-| push / PR / 手动未勾选 | 校验并使用仓库保底包（秒级） |
-| 手动勾选 `regen_toolchain` | 从源码现编，产出 `toolchains/tc-*.tar.gz`，复制为 `toolchain.tar.gz` 上传 artifact |
+| push / PR | 默认用最新的版本化包；没有则用保底包 |
+| 手动 | 可用 `toolchain` 输入指定 `baseline`（强制保底包）或具体文件名 |
+
+编译前校验工具链包完整性（gcc driver、libc.a 存在），产物再校验
+`Machine: ARM` / `soft-float ABI` / 无 `PT_INTERP` / 体积下限。
 
 **tag 推送不会触发 CI**。发布 Release 由本地脚本 `scripts/release.sh` 完成，
-见下一节。这样避免"随手推个 tag 就触发一整套耗时构建"的不可控行为。
-
-**CI 里不推送仓库**（`--no-push`），避免 CI 反复产生提交。需要把新工具链
-入库时，从 Actions 下载 artifact 后本地提交。
-
-`arm-build` job 通过 `needs: [toolchain]` + `download-artifact` 拿到本次
-流水线产出的包，并用 `sha256sum -c` 校验，确保用的是这一份而非 checkout
-自带的旧文件。
+见 [release.md](release.md)。
 
 ## 八、常见问题
 

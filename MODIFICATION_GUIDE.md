@@ -409,7 +409,8 @@ sh scripts/pack-toolchain.sh /path/to/full/toolchain toolchain.tar.gz
 |---|---|---|
 | **用仓库内的包**（默认） | `sh build.sh arm`<br>`sh build.sh --with-repo-tc arm` | 直接用 `./toolchain.tar.gz`，CI 走这条 |
 | **现场生成** | `sh build.sh --gen-toolchain --tc-dir <完整工具链>` | 先从完整工具链提取最小集打包，再编译 |
-| **用版本化包** | `sh build.sh --toolchain latest arm`<br>`sh build.sh --toolchain tc-gcc14.4.0 arm` | 用 `toolchains/` 里已编译好的包 |
+| **用版本化包** | `sh build.sh arm`（默认）<br>`sh build.sh --toolchain tc-gcc14.4.0 arm` | 默认用 `toolchains/` 里最新的包，无则回退保底包 |
+| **强制保底包** | `sh build.sh --toolchain baseline arm` | 强制用 `toolchain.tar.gz` |
 | **现场编译** | `sh build.sh --toolchain build arm` | 调 `scripts/build-toolchain.sh`，编完自动推送再用它编译 |
 
 其他参数：
