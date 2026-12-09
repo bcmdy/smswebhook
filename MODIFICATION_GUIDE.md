@@ -531,7 +531,9 @@ file output/smswebhook
 
 # 4. 大小对比
 ls -l output/smswebhook
-# 实测: 807,508 B（旧版 795,208 B / 新版 860,744 B）
+# 实测（取决于用哪套工具链）：
+#   保底包 toolchain.tar.gz（GCC 4.9.3）        → 807,508 B
+#   源码新编包 toolchains/tc-gcc14*（GCC 14）   → 860,692 B
 # 800KB ~ 1MB 之间都正常。小于 100 KB 说明没编进 sqlite3。
 
 # 5. 在设备上验证（最可靠）
@@ -635,13 +637,24 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 
 ### 6.3 实际使用的 workflow
 
-仓库里的 `.github/workflows/build.yml`，四个 job：
+工具链编译与日常构建已拆成两个独立 workflow：
+
+**`.github/workflows/toolchain.yml`**（仅手动触发）
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `buildroot_version` | `latest` | 自动探测最新正式版；也可填具体版本 |
+| `keep` | `3` | 版本化包保留份数 |
+| `commit_result` | `true` | 编完是否自动提交回仓库 |
+
+成功后会 `git add toolchains/` 并推送，下次 `build.yml` 自动用上新工具链。
+
+**`.github/workflows/build.yml`**（push / PR / 手动）
 
 | job | 作用 |
 |---|---|
 | `host-test` | `sh build.sh host` + 跑 `scripts/test_response_buffer.sh` |
-| `arm-build` | 装 apt 前端 → 用仓库内 `toolchain.tar.gz` 编译 → 校验 ELF → 上传 artifact |
-| `regen-toolchain` | 手动触发：从 Buildroot 源码现编工具链（带缓存，约 40~90 分钟），上传新包 |
+| `arm-build` | 默认用最新版本化包（无则保底包）编译 → 校验 ELF → 上传 artifact |
 | `release` | 仅在手动触发且填写 `release_tag` 时执行，创建 Release 并上传产物 |
 
 关键步骤摘录：
@@ -710,9 +723,9 @@ sh build.sh --toolchain build arm
 
 **方式 B：CI 里生成**
 
-Actions 页面手动触发 workflow，勾选 `regen_toolchain`。CI 会缓存
-`.buildroot/dl` 与 `output/`，重复构建明显更快；成功后下载 `toolchain-tar-gz`
-artifact，把 `toolchain.tar.gz` 提交进仓库。
+Actions 页面手动触发 `编译工具链` workflow（`.github/workflows/toolchain.yml`）。
+它会缓存 `.buildroot-cache/dl`（Buildroot 下载的源码包），重复构建明显更快；
+成功后自动把新包提交进 `toolchains/` 并推送，同时也上传 artifact 备用。
 
 **方式 C：从已有的完整工具链提取**（仅当你手头正好有一套同构工具链）
 
@@ -841,22 +854,30 @@ t0_vval=0
 
 ☑ 步骤 4：提交修改（本地提交，不推送）
 
-☑ 步骤 5：配置 GitHub Actions
-           · .github/workflows/build.yml 已创建
+☑ 步骤 5：配置 GitHub Actions（已拆成两个 workflow）
+           · .github/workflows/toolchain.yml（仅手动）
+             - build-toolchain ：从源码编译工具链，编完自动提交回仓库
+           · .github/workflows/build.yml（push / PR / 手动）
              - host-test       ：编译主机版 + 跑回归测试
-             - arm-build       ：用仓库内 toolchain.tar.gz 编译 + 校验 ELF
-             - regen-toolchain ：手动触发，从源码编译工具链并上传 artifact
+             - arm-build       ：默认最新版本化包编译 + 校验 ELF
              - release         ：仅在手动触发并填写 release_tag 时执行
-           · toolchain.tar.gz（4 MB 精简包）已入库，无需再上传大文件
+           · toolchain.tar.gz（4 MB 保底包）已入库，无需再上传大文件
 
-☑ 步骤 6：本地已实测验证（Docker + ubuntu:22.04）
+☑ 步骤 6：已实测验证
+           【本地：Docker + ubuntu:22.04】
            · 主机版编译成功，回归测试 3/3 通过
            · 负向对照：修复前的 webhook.c 跑同一测试 → 失败（证明测试有效）
-           · ARM 交叉编译成功：
+           · ARM 交叉编译成功（用保底包 GCC 4.9.3）：
              ELF 32-bit LSB executable, ARM, EABI5, statically linked, stripped
              807,508 B，无 PT_INTERP，BuildID 可复现
            · build.sh 全部模式验证通过：
-             --with-repo-tc / --gen-toolchain / host / all / --help / 缺包报错
+             default / baseline / latest / build / gen / list / 兼容旧选项
+           【CI：GitHub Actions】
+           · toolchain.yml：从 Buildroot 源码编译成功，包已自动提交回仓库
+             （toolchains/tc-gcc14.4.0-*.tar.gz，产物 860,692 B）
+           · build.yml：host-test / arm-build / release 三个 job 全绿
+           · Release v1.0.0 已创建并上传产物，发布链路实测可用
+           · 并发行为已确认：同 commit 重复触发时旧的显示 cancelled（预期）
 
 □ 步骤 7：部署到设备并验证飞书推送（参考 5.2 / 5.3 节）
            需要真机 adb 连接，当前会话无设备
@@ -896,11 +917,15 @@ Ubuntu 22.04 起已移除该包（可用 `libmpfr6` 但 soname 不匹配）。
 
 ### Q2：编译产物大小多少算正常？
 
-| 版本 | 大小 | 说明 |
-|---|---|---|
-| 旧版（设备上） | 795,208 B | 已 strip |
-| 新版（kit 里） | 860,744 B | 已 strip |
-| 你的产物 | 800 KB ~ 1 MB | 正常范围 |
+| 版本 | 大小 | 工具链 | 说明 |
+|---|---|---|---|
+| 旧版（设备上） | 795,208 B | 厂商 GCC 4.9.3 | 已 strip |
+| 新版（kit 里） | 860,744 B | 厂商较新版本 | 已 strip |
+| 保底包编译 | 807,508 B | `toolchain.tar.gz`（GCC 4.9.3） | 已 strip |
+| 源码新编包编译 | 860,692 B | `toolchains/tc-gcc14*`（GCC 14） | 已 strip |
+
+产物大小取决于所用工具链的 GCC 版本，**800 KB ~ 1 MB 都正常**。
+用 `sh build.sh --toolchain list` 可查看当前有哪些工具链。
 
 如果产物 **< 100 KB**，说明没编进 sqlite3.c（那是 9 MB 的源码，编完约 500 KB）。
 如果 **> 2 MB**，可能是没 strip。

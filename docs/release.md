@@ -64,6 +64,28 @@ sh scripts/release.sh v1.0.0
 | tag 已存在 | 本地或远程已有同名 tag，换一个版本号 |
 | 403 Resource not accessible | workflow 权限不足，见上 |
 | 产物校验失败 | 编译产物不是 ARM 或不是 soft-float ABI |
+| job 被 cancelled 而非失败 | 同一 commit 重复触发，被并发规则取消（见下） |
+
+### 并发行为须知
+
+`build.yml` 用 `concurrency: build-<ref>` + `cancel-in-progress: true`。
+因此对**同一个 commit** 连续触发（例如先 push 再手动 Run）时，
+后启动的运行会取消先前的运行，前一次显示为 `cancelled` 而非 `failure`。
+这是预期行为——同一 commit 无需重复构建。想避免误判，看结论前先确认
+是 `cancelled` 还是 `failure`。
+
+### 实测记录
+
+CI 发布链路已于 commit `94cbccc` 实测通过（run 48223665939 全绿），
+产出 Release `v1.0.0`：
+
+| 资产 | 大小 | 说明 |
+|---|---|---|
+| `smswebhook-v1.0.0` | 860,692 B | 由源码新编的 GCC 14 工具链编译 |
+| `sha256.txt` | 227 B | 产物 sha256 + 构建期指纹 |
+
+注意：产物大小随工具链 GCC 版本变化（保底包 GCC 4.9.3 约 807 KB，
+新编包 GCC 14 约 860 KB），两者都在正常范围内，不影响功能。
 
 ## 三、本地脚本发布
 

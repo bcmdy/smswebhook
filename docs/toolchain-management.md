@@ -234,8 +234,14 @@ TC_KEEP=2 sh scripts/prune-toolchains.sh
 编译前校验工具链包完整性（gcc driver、libc.a 存在），产物再校验
 `Machine: ARM` / `soft-float ABI` / 无 `PT_INTERP` / 体积下限。
 
-**tag 推送不会触发 CI**。发布 Release 由本地脚本 `scripts/release.sh` 完成，
-见 [release.md](release.md)。
+**tag 推送不会触发 CI**。发布 Release 由手动触发填 `release_tag`，
+或本地脚本 `scripts/release.sh` 完成，见 [release.md](release.md)。
+
+**并发行为**：`build.yml` 用 `concurrency: build-<ref>` + `cancel-in-progress: true`。
+对同一个 commit 连续触发时，后启动的运行会取消先前的，前一次显示为
+`cancelled` 而非 `failure`——这是预期行为，同一 commit 无需重复构建。
+`toolchain.yml` 用独立并发组且 `cancel-in-progress: false`，
+耗时的工具链编译不会被其它运行打断。
 
 ## 八、常见问题
 

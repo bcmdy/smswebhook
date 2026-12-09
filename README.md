@@ -17,8 +17,8 @@
 | 已知缺陷 4（响应缓冲区 1024 B） | ✅ **已修复**（`SW_RESP_BUF` = 8192，见文档 4.0 节） |
 | 回归测试 | ✅ `scripts/test_response_buffer.sh`（含飞书 1301 B 响应头场景） |
 | 工具链 | ✅ `toolchain.tar.gz` 已入库（4 MB 精简包，开箱即用） |
-| CI | ✅ `.github/workflows/build.yml`（宿主机测试 + ARM 交叉编译） |
-| 发布 | ✅ CI 填 `release_tag` 输入，或本地 `scripts/release.sh` |
+| CI | ✅ `build.yml`（测试 + 编译 + 发布）、`toolchain.yml`（编译工具链） |
+| 发布 | ✅ CI 填 `release_tag` 输入，或本地 `scripts/release.sh`（已实测，见 `v1.0.0`） |
 
 ## 目标设备
 
@@ -115,28 +115,47 @@ sh scripts/release.sh v1.1.0-rc1 --prerelease
 
 ### 前置依赖
 
-| 依赖 | 说明 |
-|---|---|
-| Linux 环境 | WSL / Docker / Linux 机器（Windows 无法直接编译） |
-| `make` | 构建 |
-| `gcc-arm-linux-gnueabi` | 交叉编译前端，`apt install gcc-arm-linux-gnueabi` |
-| `python3` + `curl` | 仅回归测试需要 |
+| 依赖 | 用于 | 说明 |
+|---|---|---|
+| Linux 环境 | 全部 | WSL / Docker / Linux 机器（Windows 无法直接编译） |
+| `make` + `gcc` + `libc6-dev` | 构建 | 编主机测试版与交叉编译前端 |
+| `gcc-arm-linux-gnueabi` | ARM 编译 | `apt install gcc-arm-linux-gnueabi` |
+| `python3` + `curl` | 回归测试 / 发布脚本 | 测试用；`release.sh` 用 python 生成 JSON |
+| `readelf`（binutils） | 产物校验 | 系统自带即可，**不需** cross-binutils |
+| bison/flex/bc 等 | 编工具链 | 仅 `build-toolchain.sh` 需要 |
 
-编译前端用 apt 的 `arm-linux-gnueabi-gcc`，目标 ABI 由 `toolchain.tar.gz` 里的 uClibc
+编译前端用 apt 的 `arm-linux-gnueabi-gcc`，目标 ABI 由工具链包里的 uClibc
 sysroot 决定。**不要**用 SDK 自带的 gcc 4.9.3：它的 `cc1` 依赖 `libmpfr.so.4`，
 新版 Ubuntu 已移除该包。
+
+预置环境可直接用容器：
+
+```sh
+docker build -t smswebhook-build:jammy .devcontainer/
+docker run --rm -v "$PWD:/src" -w /src smswebhook-build:jammy sh build.sh all
+```
 
 ## 目录
 
 ```
 src/                  C 源码
 third_party/          sqlite3 + bearssl
-.github/              GitHub Actions：宿主机测试 + ARM 交叉编译
-scripts/              回归测试 + 工具链编译/打包/清理 + 发布
-build.sh              构建入口（工具链两种获取方式）
+.github/
+  workflows/
+    build.yml         日常构建：host-test / arm-build / release
+    toolchain.yml     编译工具链（手动触发，编完提交回仓库）
+  buildroot/          Buildroot defconfig（soft-float + uClibc）
+.devcontainer/        构建环境 Dockerfile
+scripts/
+  build-toolchain.sh  从 Buildroot 源码编译工具链（含版本探测、打包、推送）
+  pack-toolchain.sh   从已有完整工具链提取精简包
+  prune-toolchains.sh 清理旧版本化包
+  release.sh          本地发布：编译 + 打 tag + 创建 Release
+  test_response_buffer.sh  响应缓冲区回归测试
+build.sh              构建入口（工具链选择）
 make.sh               底层编译脚本（arm / host）
 toolchain.tar.gz      保底工具链（4 MB，已入库，永不删除）
-toolchains/           版本化工具链（最多 3 份）
-docs/                 文档（含工具链管理说明）
+toolchains/           版本化工具链（最多 3 份）+ manifest.txt
+docs/                 toolchain-management.md / release.md
 test-host.sh          主机测试
 ```
