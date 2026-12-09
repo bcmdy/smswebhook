@@ -1,0 +1,230 @@
+# 工具链管理
+
+本文档说明 smswebhook 的工具链如何编译、存放、选择与清理。
+
+## 一、背景：为什么要自己维护工具链
+
+目标设备是 **ARMv7-A + soft-float ABI + uClibc**（中兴 F32 Pro 等）。
+
+| 来源 | 结论 |
+|---|---|
+| Bootlin `armv7-eabihf` | ❌ **hard-float**，函数调用约定与设备不兼容 |
+| apt `gcc-arm-linux-gnueabi` | ⚠️ sysroot 是 glibc，不能直接用于目标 ABI |
+| SDK 自带 GCC 4.9.3 的 `cc1` | ❌ 依赖 `libmpfr.so.4`，Ubuntu 22.04+ 已移除 |
+
+因此这套 soft-float + uClibc 组合**没有官方预编译分发包**，只能自行构建。
+
+当前的做法：用 apt 的 `arm-linux-gnueabi-gcc` 当**编译前端**，`--sysroot` 指向
+我们维护的 uClibc sysroot。目标 ABI 由 sysroot 决定，与前端 glibc 无关。
+
+## 二、两类工具链包
+
+| 类型 | 路径 | 说明 | 可否删除 |
+|---|---|---|---|
+| **保底包** | `toolchain.tar.gz` | 从厂商旧工具链（GCC 4.9.3）提取，无 wrapper 机制 | ❌ **永不删除** |
+| **版本化包** | `toolchains/tc-gcc<ver>-<时间戳>.tar.gz` | 从 Buildroot 源码新编（GCC 14，含 wrapper 机制） | ✅ 超过保留数删最旧 |
+
+保底包的作用：当 Buildroot 源码下载失败、或新工具链编译出问题时，仍能用它
+编出可用的 ARM 产物。**任何编译、打包、清理操作都不得删除或覆盖它。**
+
+两者结构不同但都能用：
+
+```
+旧工具链（保底包）          新工具链（版本化包）
+  <prefix>-gcc                <prefix>-gcc          ← 壳
+    （真实二进制）              toolchain-wrapper    ← 参数处理
+                              <prefix>-gcc.br_real ← 真实二进制
+```
+
+## 三、目录结构
+
+```
+toolchain.tar.gz                     保底包（入库，不删）
+toolchains/
+  manifest.txt                       清单
+  tc-gcc14.4.0-20261209-101530.tar.gz
+  tc-gcc14.4.0-20261208-183000.tar.gz
+scripts/
+  build-toolchain.sh                 编译工具链 + 打包 + 清单 + 清理 + 推送
+  prune-toolchains.sh                清理旧版本化包
+  pack-toolchain.sh                  从已有完整工具链提取精简包
+build.sh                             构建入口，提供工具链选择
+```
+
+`toolchains/manifest.txt` 每行格式：
+
+```
+<文件名> <sha256> <创建时间(UTC)> <gcc版本> <buildroot版本>
+```
+
+## 四、编译工具链
+
+```sh
+# 默认：编译后自动推送，保留最近 3 份
+sh scripts/build-toolchain.sh
+
+# 指定 Buildroot 版本
+sh scripts/build-toolchain.sh --version 2026.08.2
+
+# 只编不推送（CI 用）
+sh scripts/build-toolchain.sh --no-push
+
+# 不清理旧包
+sh scripts/build-toolchain.sh --no-prune
+
+# 保留 5 份
+sh scripts/build-toolchain.sh --keep 5
+```
+
+编译流程：
+
+1. 下载 / 复用 Buildroot 源码
+2. 应用 `defconfig`，**显式校验** `BR2_ARM_EABI` / `BR2_ARM_SOFT_FLOAT` /
+   `BR2_TOOLCHAIN_BUILDROOT_UCLIBC` 确实生效
+3. `make toolchain`
+4. **编译测试程序并用 readelf 校验 ELF flags 必须含 `soft-float`**，不符直接失败
+5. 提取精简包 → `toolchains/tc-gcc<ver>-<时间戳>.tar.gz`
+6. 更新 `manifest.txt`
+7. 清理超出保留数的旧包
+8. `git add toolchains/` → commit → push
+
+### 4.1 关键校验（为什么必须有）
+
+Buildroot 对**未知配置符号静默忽略**。如果只检查 `make` 是否成功，可能编出
+ABI 错误的工具链却浑然不觉。因此第 2、4 步是硬性关卡：
+
+- 第 2 步防止 defconfig 符号名变更导致静默落成 hard-float
+- 第 4 步用实际产物验证，是最后一道保险
+
+### 4.2 推送的边界
+
+只操作 `toolchains/` 目录与 `manifest.txt`：
+
+```sh
+git add -- "$TC_LIST_DIR"        # 只加工具链目录
+git commit -- "$TC_LIST_DIR"     # 只提交该目录
+```
+
+绝不 `git add -A`，绝不触碰保底包、源码或其它文件。
+
+## 五、编译程序时选择工具链
+
+```sh
+# 用保底包（默认）
+sh build.sh arm
+
+# 用最新的版本化包；没有则回退保底包
+sh build.sh --toolchain latest arm
+
+# 按名字前缀选
+sh build.sh --toolchain tc-gcc14.4.0 arm
+
+# 现场编译工具链再用它编译（约 1 小时，编完自动推送）
+sh build.sh --toolchain build arm
+
+# 用任意本地包
+sh build.sh --toolchain /path/to/xxx.tar.gz arm
+
+# 看有哪些可用
+sh build.sh --toolchain list
+```
+
+其它相关选项：
+
+| 选项 | 说明 |
+|---|---|
+| `--keep <n>` | `--toolchain build` 时版本化包保留份数（默认 3） |
+| `--no-push` | `--toolchain build` 时编完不推送 |
+| `--br-version <v>` | 指定 Buildroot 版本 |
+| `--tc-dir <目录>` | 复用已有 Buildroot 工作目录 |
+| `--gen-toolchain` | 从本地完整工具链提取精简包 |
+| `--pack-only` | 只生成工具链包，不编译程序 |
+
+### 5.1 兼容旧选项
+
+| 旧选项 | 等价于 |
+|---|---|
+| `--with-repo-tc` | `--toolchain default` |
+| `--from-source` | `--toolchain build` |
+
+## 六、清理规则
+
+```sh
+sh scripts/prune-toolchains.sh          # 保留 3 份
+sh scripts/prune-toolchains.sh 5        # 保留 5 份
+TC_KEEP=2 sh scripts/prune-toolchains.sh
+```
+
+逻辑：
+
+1. 列出 `toolchains/*.tar.gz`，按**修改时间**从旧到新
+2. 超出保留数的，从最旧开始删除
+3. 同步删除 `manifest.txt` 中对应条目
+4. **绝不触碰保底包**
+
+## 七、CI 中的使用
+
+`.github/workflows/build.yml` 的 `toolchain` job：
+
+| 触发方式 | 行为 |
+|---|---|
+| push / PR / 手动未勾选 | 校验并使用仓库保底包（秒级） |
+| 手动勾选 `regen_toolchain` | 从源码现编，产出 `toolchains/tc-*.tar.gz`，复制为 `toolchain.tar.gz` 上传 artifact |
+
+**CI 里不推送仓库**（`--no-push`），避免 CI 反复产生提交。需要把新工具链
+入库时，从 Actions 下载 artifact 后本地提交。
+
+`arm-build` job 通过 `needs: [toolchain]` + `download-artifact` 拿到本次
+流水线产出的包，并用 `sha256sum -c` 校验，确保用的是这一份而非 checkout
+自带的旧文件。
+
+## 八、常见问题
+
+### Q1：为什么版本化包和保底包结构不同？
+
+保底包来自 GCC 4.9.3 时代，`<prefix>-gcc` 是真实二进制。版本化包来自
+Buildroot 2024+（GCC 14），采用 wrapper 机制，需要 `toolchain-wrapper` +
+`<prefix>-gcc.br_real` 三个文件协作。
+
+`build.sh` 解压后会自动判断：若存在 `toolchain-wrapper`，则强制要求
+`.br_real` 也存在，否则报错并提示重新生成。这是之前踩过的坑——只复制
+`gcc` 会导致 `gcc.br_real: No such file or directory`。
+
+### Q2：为什么清理按修改时间而不是文件名时间戳？
+
+git checkout 会重置文件修改时间，但本地编译产物不会。用修改时间能反映
+"哪份是最近生成的"。文件名里的时间戳仅用于可读性。
+
+### Q3：`--toolchain latest` 会不会选到坏包？
+
+选择时只按时间排序，不校验内容。但 `build.sh` 解压后会做完整性检查
+（gcc driver 存在、wrapper 三件套齐全），坏包会在解压阶段就失败。
+
+### Q4：推送失败怎么办？
+
+脚本会保留本地包并打印提示，不会静默吞掉。可手动执行 `git push`。
+常见原因：无远程、无权限、或本地有冲突。
+
+### Q5：保底包会被覆盖吗？
+
+不会。`build-toolchain.sh` 在打包前有显式检查：
+
+```sh
+case "$OUT" in
+"$BASELINE_PKG") echo "拒绝写入保底包路径" >&2; exit 1 ;;
+esac
+```
+
+版本化包一律输出到 `toolchains/` 下，与保底包不在同一目录。
+
+## 九、相关文件
+
+| 文件 | 作用 |
+|---|---|
+| `build.sh` | 构建入口，工具链选择 |
+| `make.sh` | 底层编译（接收解压后的工具链路径） |
+| `scripts/build-toolchain.sh` | 编译工具链 + 打包 + 清单 + 清理 + 推送 |
+| `scripts/prune-toolchains.sh` | 清理旧版本化包 |
+| `scripts/pack-toolchain.sh` | 从已有完整工具链提取精简包 |
+| `.github/buildroot/smswebhook_toolchain_defconfig` | Buildroot 配置 |
+| `.devcontainer/Dockerfile` | 构建环境镜像 |

@@ -48,22 +48,40 @@ sh build.sh all
 sh scripts/test_response_buffer.sh output/smswebhook-host
 ```
 
-### 需要重新生成工具链包时
+### 选择工具链
 
-`toolchain.tar.gz` 是从完整 Buildroot 工具链里提取的最小集合（只含 sysroot + libgcc +
-gcc driver）。需要重建时，直接从 Buildroot 源码编译——**不依赖任何第三方成品**
-（设备是 soft-float ABI，而公开预编译工具链都是 hard-float，用不了）：
+仓库里有两类工具链：
+
+| 类型 | 路径 | 说明 |
+|---|---|---|
+| **保底包** | `toolchain.tar.gz` | 开箱可用，**永不删除** |
+| **版本化包** | `toolchains/tc-gcc*.tar.gz` | 从源码新编，最多保留 3 份 |
 
 ```sh
-# 从源码编译工具链并验证（约 1 小时）
-sh build.sh --from-source
-
-# 只编工具链，不编程序
-sh build.sh --from-source --pack-only
+sh build.sh arm                              # 用保底包（默认）
+sh build.sh --toolchain latest arm           # 用最新的版本化包
+sh build.sh --toolchain tc-gcc14.4.0 arm     # 按名字前缀选
+sh build.sh --toolchain build arm            # 现场编译工具链再用它编译
+sh build.sh --toolchain list                 # 看有哪些可用
 ```
 
-也可以从 CI 生成：Actions 页面手动触发 workflow，勾选 `regen_toolchain`，
-下载 `toolchain-tar-gz` artifact。
+### 编译新工具链
+
+设备是 soft-float ABI，公开的预编译工具链都是 hard-float，用不了，
+只能从 Buildroot 源码自行构建（约 1 小时）：
+
+```sh
+# 编译后自动推送到本仓库，保留最近 3 份
+sh scripts/build-toolchain.sh
+
+# 只编不推
+sh scripts/build-toolchain.sh --no-push
+
+# 或用 build.sh，编完直接用它编译程序
+sh build.sh --toolchain build arm
+```
+
+详见 [docs/toolchain-management.md](docs/toolchain-management.md)。
 
 `sh build.sh --help` 查看全部选项。
 
@@ -86,9 +104,11 @@ sysroot 决定。**不要**用 SDK 自带的 gcc 4.9.3：它的 `cc1` 依赖 `li
 src/                  C 源码
 third_party/          sqlite3 + bearssl
 .github/              GitHub Actions：宿主机测试 + ARM 交叉编译
-scripts/              回归测试 + 工具链打包
+scripts/              回归测试 + 工具链编译/打包/清理
 build.sh              构建入口（工具链两种获取方式）
 make.sh               底层编译脚本（arm / host）
-toolchain.tar.gz      精简工具链（4 MB，已入库）
+toolchain.tar.gz      保底工具链（4 MB，已入库，永不删除）
+toolchains/           版本化工具链（最多 3 份）
+docs/                 文档（含工具链管理说明）
 test-host.sh          主机测试
 ```

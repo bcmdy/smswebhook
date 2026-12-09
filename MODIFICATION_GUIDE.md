@@ -367,7 +367,14 @@ toolchain/
 
 **获取方式**：这类完整工具链来自厂商（中兴）的 Buildroot 定制构建，**没有公开的
 官方分发渠道**。本仓库因此不依赖它，而是自带精简包 `toolchain.tar.gz`，
-需要重建时用 `sh build.sh --from-source` 从 Buildroot 源码现编（见 6.4 节）。
+需要重建时用 `sh build.sh --toolchain build` 从 Buildroot 源码现编（见 6.4 节）。
+
+**工具链分两类**（详见 [docs/toolchain-management.md](docs/toolchain-management.md)）：
+
+| 类型 | 路径 | 说明 |
+|---|---|---|
+| 保底包 | `toolchain.tar.gz` | 开箱可用，**永不删除** |
+| 版本化包 | `toolchains/tc-gcc*.tar.gz` | 源码新编，最多保留 3 份，超出删最旧 |
 
 ### 4.1.1 仓库内的精简工具链（推荐）
 
@@ -402,6 +409,8 @@ sh scripts/pack-toolchain.sh /path/to/full/toolchain toolchain.tar.gz
 |---|---|---|
 | **用仓库内的包**（默认） | `sh build.sh arm`<br>`sh build.sh --with-repo-tc arm` | 直接用 `./toolchain.tar.gz`，CI 走这条 |
 | **现场生成** | `sh build.sh --gen-toolchain --tc-dir <完整工具链>` | 先从完整工具链提取最小集打包，再编译 |
+| **用版本化包** | `sh build.sh --toolchain latest arm`<br>`sh build.sh --toolchain tc-gcc14.4.0 arm` | 用 `toolchains/` 里已编译好的包 |
+| **现场编译** | `sh build.sh --toolchain build arm` | 调 `scripts/build-toolchain.sh`，编完自动推送再用它编译 |
 
 其他参数：
 
@@ -662,18 +671,23 @@ GitHub Actions 的 `ubuntu-latest` runner 自带完整 Linux 环境，是最省�
 
 **方式 A：从 Buildroot 源码现编（不依赖任何第三方成品）**
 
+工具链编译已拆成独立脚本 `scripts/build-toolchain.sh`：
+
 ```sh
-# 编译工具链并立即用它编译一遍程序验证（约 1 小时）
-sh build.sh --from-source
+# 编译工具链，完成后自动推送到本仓库（保留最近 3 份）
+sh scripts/build-toolchain.sh
 
-# 只编工具链，不编程序
-sh build.sh --from-source --pack-only
+# 只编不推
+sh scripts/build-toolchain.sh --no-push
 
-# 指定 Buildroot 版本
-sh build.sh --from-source --br-version 2026.08.2
+# 指定 Buildroot 版本 / 保留份数
+sh scripts/build-toolchain.sh --version 2026.08.2 --keep 5
+
+# 或者用 build.sh：编完直接用它编译程序
+sh build.sh --toolchain build arm
 ```
 
-底层调用 `scripts/build-toolchain.sh`，它会：
+脚本会：
 
 1. 下载并解压指定版本的 Buildroot 源码到 `.buildroot/`
 2. 应用 `.github/buildroot/smswebhook_toolchain_defconfig`
@@ -686,6 +700,12 @@ sh build.sh --from-source --br-version 2026.08.2
 
 > 第 3、5 步是这个脚本的核心价值：Buildroot 对未知配置符号是**静默忽略**的，
 > 如果只检查 `make` 是否成功，可能编出 ABI 错误的工具链却浑然不觉。
+
+**打包与推送**：产物命名 `toolchains/tc-gcc<版本>-<时间戳>.tar.gz`，
+同步更新 `toolchains/manifest.txt`（记录 sha256、时间、gcc 与 Buildroot 版本），
+超出保留份数自动删除最旧的。默认会 `git add toolchains/` 并提交推送，
+**只操作 `toolchains/` 目录，绝不触碰保底包 `toolchain.tar.gz`**。
+用 `--no-push` 可关闭推送。
 
 **方式 B：CI 里生成**
 
@@ -824,7 +844,7 @@ t0_vval=0
            · .github/workflows/build.yml 已创建
              - host-test       ：编译主机版 + 跑回归测试
              - arm-build       ：用仓库内 toolchain.tar.gz 编译 + 校验 ELF
-             - regen-toolchain ：手动触发，重新生成 toolchain.tar.gz
+             - regen-toolchain ：手动触发，从源码编译工具链并上传 artifact
              - release         ：打 tag 时发布
            · toolchain.tar.gz（4 MB 精简包）已入库，无需再上传大文件
 

@@ -16,8 +16,14 @@ name: 构建 smswebhook
 # 这样「本次构建用的是哪个工具链」始终明确、可追溯。
 on:
   push:
+    # 分支与 tag 都要触发：
+    #   · 分支推送 → 普通构建（快速验证）
+    #   · tag 推送 → 完整构建，最后由 release job 发布
+    # 注意不要写 tags-ignore: ['**']，那会把 tag 推送整个排除掉，
+    # 导致 release job（条件为 refs/tags/ 前缀）永远不执行。
+    # tag 推送不会命中 branches 规则，反之亦然，因此可以同时列出。
     branches: ['**']
-    tags-ignore: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -174,9 +180,19 @@ jobs:
             rm -rf .buildroot/dl
             ln -s "$PWD/.buildroot-cache/dl" .buildroot/dl
           fi
-          # 脚本内部会强制校验产物 ABI 必须是 soft-float，不符直接失败
-          sh scripts/build-toolchain.sh "$BUILDROOT_VERSION" "$PWD/toolchain.tar.gz" \
+          # CI 里不推送仓库（避免 CI 反复提交），只生成版本化包。
+          # --no-push 让脚本跳过 git 操作；--no-prune 保留本次全部产出，
+          # 具体留哪些由人工决定（CI 产物仅用于本次流水线）。
+          sh scripts/build-toolchain.sh \
+            --version "$BUILDROOT_VERSION" \
+            --no-push --no-prune \
             2>&1 | tee toolchain-build.log
+          # 版本化包在 toolchains/ 下，取最新的一份
+          NEWEST=$(ls -1t toolchains/*.tar.gz | head -1)
+          test -n "$NEWEST"
+          echo "本次产出: $NEWEST"
+          # 复制为统一名字，供下游 arm-build 与 artifact 使用
+          cp -f "$NEWEST" toolchain.tar.gz
           ls -lh toolchain.tar.gz
           tar tzf toolchain.tar.gz >/dev/null
 

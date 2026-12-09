@@ -7,11 +7,18 @@ output/
 
 # Buildroot 工作目录（源码 + 下载 + 编译输出，体积很大，不入库）
 .buildroot/
+.buildroot-cache/
 
-# 完整工具链目录（体积大，不入库）；精简包 toolchain.tar.gz 已入库
+# 完整工具链目录（体积大，不入库）
+# 注意：仓库根目录的 toolchain.tar.gz 是保底包，必须入库，不要忽略它。
+# toolchains/ 是版本化包目录，也需要入库，因此同样不在此忽略。
 toolchain/
 toolchain-full.tar.gz
 br.tar.gz
+
+# 工具链打包的临时文件
+toolchains/*.tar.gz.tmp.*
+toolchains/manifest.txt.tmp.*
 
 # 编辑器/系统
 .vscode/

@@ -1,26 +1,77 @@
 #!/bin/sh
-# 从 Buildroot 源码现编 soft-float / uClibc-ng 工具链，并提取精简包。
+# 从 Buildroot 源码现编 soft-float / uClibc-ng 工具链，版本化打包并可自动推送。
 #
 # 为什么需要它：目标设备是 ARMv7-A + soft-float ABI + uClibc，而 Bootlin 等
 # 公开预编译工具链只有 armv7-eabihf（hard-float），与设备 ABI 不兼容；
 # 这套组合没有官方成品分发包，只能自己从源码构建。
 #
 # 用法：
-#   sh scripts/build-toolchain.sh [buildroot版本] [输出文件]
-#   默认版本 2026.08.2，默认输出 ./toolchain.tar.gz
+#   sh scripts/build-toolchain.sh [选项]
+#
+# 选项：
+#   --version <v>     Buildroot 版本（默认 2026.08.2）
+#   --out <路径>      指定输出包路径（默认 toolchains/tc-gcc<ver>-<时间戳>.tar.gz）
+#   --keep <n>        版本化包保留份数（默认 3）
+#   --no-push         编译完不提交推送（默认会推送）
+#   --no-prune        不清理旧包
+#   --reuse <目录>    复用已有 Buildroot 工作目录（配合缓存）
+#
+# 产物：toolchains/tc-gcc<gcc版本>-<YYYYMMDD>-<HHMMSS>.tar.gz
+#   并更新 toolchains/manifest.txt，必要时清理旧版本。
+#
+# 安全边界（重要）：
+#   · 只写 toolchains/ 下的新包与 manifest.txt
+#   · 绝不删除或覆盖仓库根目录的保底包 toolchain.tar.gz
+#   · git 只 add 上述路径
 #
 # 依赖：make、gcc、g++、bison、flex、bc、wget/curl、tar、cpio、rsync、
 #       python3、perl、unzip、file（Debian/Ubuntu 见 .devcontainer）
-#
-# 产物：toolchain.tar.gz，可直接被 build.sh 使用（结构与 pack-toolchain.sh 一致）
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-BR_VERSION=${1:-2026.08.2}
-OUT=${2:-$ROOT/toolchain.tar.gz}
 DEFCONFIG="$ROOT/.github/buildroot/smswebhook_toolchain_defconfig"
 
-WORK=${WORK:-$ROOT/.buildroot}
+BR_VERSION=2026.08.2
+OUT=""
+KEEP=${TC_KEEP:-3}
+DO_PUSH=1
+DO_PRUNE=1
+REUSE_WORK=""
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--version)   BR_VERSION=$2; shift 2 ;;
+	--out)       OUT=$2; shift 2 ;;
+	--keep)      KEEP=$2; shift 2 ;;
+	--no-push)   DO_PUSH=0; shift ;;
+	--no-prune)  DO_PRUNE=0; shift ;;
+	--reuse)     REUSE_WORK=$2; shift 2 ;;
+	-h|--help)
+		sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*)
+		# 兼容旧用法：第一个位置参数当 Buildroot 版本，第二个当输出路径
+		if [ "$BR_VERSION" = "2026.08.2" ]; then
+			BR_VERSION=$1
+		elif [ -z "$OUT" ]; then
+			OUT=$1
+		else
+			echo "未知参数: $1" >&2
+			exit 1
+		fi
+		shift
+		;;
+	esac
+done
+
+TC_LIST_DIR="$ROOT/toolchains"
+MANIFEST="$TC_LIST_DIR/manifest.txt"
+
+# 保底包：仓库根目录的 toolchain.tar.gz，任何情况下都不动它
+BASELINE_PKG="$ROOT/toolchain.tar.gz"
+
+WORK=${WORK:-${REUSE_WORK:-$ROOT/.buildroot}}
 SRC="$WORK/buildroot-$BR_VERSION"
 
 for need in make gcc g++ bison flex bc tar cpio python3 perl file; do
@@ -36,7 +87,7 @@ if [ ! -f "$DEFCONFIG" ]; then
 	exit 1
 fi
 
-mkdir -p "$WORK"
+mkdir -p "$WORK" "$TC_LIST_DIR"
 
 # ------------------------------------------------------------- 取源码 --
 # 依次尝试多个来源，每个都带超时，避免某站点慢导致无限期挂住。
@@ -327,12 +378,103 @@ rm -rf "$STAGE2"
 mkdir -p "$STAGE2/toolchain"
 mv "$STAGE/host" "$STAGE2/toolchain/"
 
+# ---------------------------------------------------------- 版本化命名 --
+# 形如 tc-gcc14.4.0-20261209-101530.tar.gz，含 gcc 版本便于识别、时间戳保证唯一
+GCC_VER=$("$TC_CC" -dumpversion 2>/dev/null || echo unknown)
+STAMP=$(date +%Y%m%d-%H%M%S)
+if [ -z "$OUT" ]; then
+	OUT="$TC_LIST_DIR/tc-gcc${GCC_VER}-${STAMP}.tar.gz"
+fi
+
+# 安全边界：绝不覆盖保底包
+case "$OUT" in
+"$BASELINE_PKG")
+	echo "拒绝写入保底包路径: $OUT" >&2
+	echo "保底包是仓库根目录的 toolchain.tar.gz，版本化包应放到 toolchains/ 下" >&2
+	exit 1
+	;;
+esac
+
 echo "== 打包 -> $OUT =="
 TMP_TAR="$OUT.tmp.$$"
 tar czf "$TMP_TAR" -C "$STAGE2" toolchain
 mv -f "$TMP_TAR" "$OUT"
 TMP_TAR=""
 
-echo "  包内文件数: $(tar tzf "$OUT" | wc -l)"
+PKG_COUNT=$(tar tzf "$OUT" | wc -l)
+echo "  包内文件数: $PKG_COUNT"
 ls -lh "$OUT"
+
+# ------------------------------------------------------------- 更新清单 --
+# 清单每行：<文件名> <sha256> <创建时间> <gcc版本> <buildroot版本>
+echo "== 更新清单 $MANIFEST =="
+SHA=$(sha256sum "$OUT" | awk '{print $1}')
+BASENAME=$(basename "$OUT")
+if [ ! -f "$MANIFEST" ]; then
+	{
+		echo "# smswebhook 版本化工具链清单"
+		echo "# 格式: <文件名> <sha256> <创建时间(UTC)> <gcc版本> <buildroot版本>"
+		echo "# 保底包 toolchain.tar.gz 不在此清单内，永不删除"
+	} > "$MANIFEST"
+fi
+printf '%s %s %s %s %s\n' \
+	"$BASENAME" "$SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+	"$GCC_VER" "$BR_VERSION" >> "$MANIFEST"
+
+# ------------------------------------------------------------- 清理旧包 --
+if [ "$DO_PRUNE" = "1" ]; then
+	echo "== 清理旧包（保留最近 $KEEP 份）=="
+	sh "$ROOT/scripts/prune-toolchains.sh" "$KEEP" "$ROOT" || {
+		echo "警告：清理失败，但新包已生成，继续" >&2
+	}
+fi
+
+# ------------------------------------------------------------- 推送 --
+if [ "$DO_PUSH" = "1" ]; then
+	echo "== 提交并推送工具链包 =="
+	if ! command -v git >/dev/null 2>&1; then
+		echo "未找到 git，跳过推送（包已保存在 $OUT）" >&2
+	elif [ ! -d "$ROOT/.git" ]; then
+		echo "当前不是 git 仓库，跳过推送（包已保存在 $OUT）" >&2
+	else
+		cd "$ROOT"
+		# 只 add 工具链目录，绝不 add 保底包或其它文件
+		git add -- "$TC_LIST_DIR" || {
+			echo "git add 失败，请手动提交 $TC_LIST_DIR" >&2
+		}
+		if git diff --cached --quiet -- "$TC_LIST_DIR"; then
+			echo "  工具链目录无变化，跳过提交"
+		else
+			MSG="新增工具链包 $BASENAME
+
+- gcc $GCC_VER / Buildroot $BR_VERSION
+- sha256: $SHA
+- 包内文件数: $PKG_COUNT
+- 保留上限 $KEEP 份，已自动清理更旧版本
+
+保底包 toolchain.tar.gz 未改动。"
+			if git commit -q -m "$MSG" -- "$TC_LIST_DIR"; then
+				echo "  已提交: $BASENAME"
+				if git push -q 2>/dev/null; then
+					echo "  已推送到远程"
+				else
+					echo "  提交成功但推送失败（可能无远程或无权限）" >&2
+					echo "  可稍后手动执行: git push" >&2
+				fi
+			else
+				echo "提交失败，包已保存在 $OUT" >&2
+			fi
+		fi
+	fi
+else
+	echo "== 跳过推送（--no-push）=="
+fi
+
+echo ""
 echo "== 完成 =="
+echo "  工具链包: $OUT"
+echo "  sha256:   $SHA"
+echo "  gcc 版本: $GCC_VER"
+echo ""
+echo "用这份工具链编译程序："
+echo "  sh build.sh --toolchain $(basename "$OUT") arm"
