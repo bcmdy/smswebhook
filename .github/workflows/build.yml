@@ -246,16 +246,39 @@ jobs:
           cat cross-build.log 2>/dev/null || echo "(空)"
           tail -n 100 cross-build.log 2>/dev/null || true
 
+      - name: 汇总产物到单一目录
+        run: |
+          set -euxo pipefail
+          # 关键：upload-artifact 传多个不同父目录的路径时，会取所有路径的
+          # 最小公共祖先作为 artifact 内部根。原先同时传 output/* 与仓库根下的
+          # cross-build.log，公共祖先是仓库根，于是 artifact 内结构变成
+          # output/smswebhook；下游下载到 dist 后实际是 dist/output/smswebhook，
+          # 与预期的 dist/smswebhook 不符，导致发布校验失败。
+          # 这里先把要发布的文件收进单一目录 artifact/，彻底消除歧义。
+          rm -rf artifact
+          mkdir -p artifact
+          cp -f output/smswebhook artifact/smswebhook
+          cp -f output/sha256.txt artifact/sha256.txt
+          cp -f toolchain-sha256.txt artifact/toolchain-sha256.txt
+          # 构建日志单独上传，不混进发布产物
+          cp -f cross-build.log artifact/cross-build.log 2>/dev/null || true
+          ls -l artifact
+
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: smswebhook-arm
-          path: |
-            output/smswebhook
-            output/sha256.txt
-            cross-build.log
-            toolchain-sha256.txt
+          # 只传一个目录 → artifact 内结构确定，下游拿到的就是根级文件名
+          path: artifact/
           if-no-files-found: error
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-build-log
+          path: cross-build.log
+          if-no-files-found: warn
 
   # ---------------------------------------------------------------- 发布发布 --
   # 仅当手动触发并填写了 release_tag 时执行。日常 push/PR 不会进入。
@@ -309,45 +332,113 @@ jobs:
           name: smswebhook-arm
           path: dist
 
+      - name: 整理产物路径
+        id: art
+        run: |
+          set -euxo pipefail
+          echo "下载后的目录结构："
+          find dist -type f | sed 's/^/  /'
+
+          # arm-build 现在把待发布文件收进单一目录 artifact/ 再上传，
+          # 因此这里正常应直接拿到 dist/smswebhook。
+          # 但为兼容历史上传方式（曾把 output/* 与根目录日志一起传，
+          # 导致 artifact 内是 output/smswebhook），这里仍做一次兜底查找，
+          # 找到后统一归一化成 dist/smswebhook 供后续步骤使用。
+          BIN=""
+          for cand in dist/smswebhook dist/output/smswebhook dist/artifact/smswebhook; do
+            if [ -f "$cand" ]; then BIN=$cand; break; fi
+          done
+          if [ -z "$BIN" ]; then
+            BIN=$(find dist -type f -name smswebhook | head -1 || true)
+          fi
+          if [ -z "$BIN" ]; then
+            echo "::error::artifact 里找不到 smswebhook 可执行文件"
+            echo "实际内容："
+            find dist -type f | sed 's/^/  /'
+            exit 1
+          fi
+          echo "找到产物: $BIN"
+          if [ "$BIN" != "dist/smswebhook" ]; then
+            cp -f "$BIN" dist/smswebhook
+          fi
+          test -f dist/smswebhook
+          chmod +x dist/smswebhook || true
+          echo "bin=dist/smswebhook" >> "$GITHUB_OUTPUT"
+
+          # sha256.txt 同样归一化
+          if [ ! -f dist/sha256.txt ]; then
+            ORIG=$(find dist -type f -name sha256.txt | head -1 || true)
+            if [ -n "$ORIG" ]; then cp -f "$ORIG" dist/sha256.txt; fi
+          fi
+
       - name: 校验产物
         run: |
           set -euxo pipefail
-          test -f dist/smswebhook
-          file dist/smswebhook
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends file gcc-arm-linux-gnueabi
-          READELF=arm-linux-gnueabi-readelf
-          HDR=$("$READELF" -h dist/smswebhook)
-          printf '%s\n' "$HDR"
-          case "$HDR" in
-          *Machine:*ARM*) echo "OK: Machine ARM" ;;
-          *) echo "::error::产物不是 ARM"; exit 1 ;;
-          esac
-          FLAGS=$(printf '%s\n' "$HDR" | sed -n 's/.*Flags: *//p' | head -1)
-          case "$FLAGS" in
-          *soft-float*) echo "OK: soft-float ABI" ;;
-          *) echo "::error::ABI 不是 soft-float: $FLAGS"; exit 1 ;;
-          esac
-          SIZE=$(stat -c%s dist/smswebhook)
+          BIN="${{ steps.art.outputs.bin }}"
+          test -f "$BIN"
+          file "$BIN"
+          SIZE=$(stat -c%s "$BIN")
           echo "产物大小: $SIZE 字节"
-          test "$SIZE" -ge 300000
+          if [ "$SIZE" -lt 300000 ]; then
+            echo "::error::产物仅 $SIZE 字节，疑似未编入 sqlite3"
+            exit 1
+          fi
+          # 用 python3 直接解析 ELF 头，不依赖额外安装的 binutils：
+          #   e_machine 在偏移 18（小端 2 字节），ARM = 40
+          #   e_flags   在偏移 36（小端 4 字节）
+          #   EF_ARM_ABI_FLOAT_SOFT = 0x200，HARD = 0x400
+          # 这样无需 apt-get，避免网络波动导致校验步骤失败。
+          python3 - "$BIN" <<'PY'
+          import struct, sys
+          p = sys.argv[1]
+          d = open(p, 'rb').read(64)
+          if d[:4] != b'\x7fELF':
+              sys.exit('不是 ELF 文件')
+          ei_class = d[4]
+          if ei_class != 1:
+              sys.exit('期望 ELF32，实际 EI_CLASS=%d' % ei_class)
+          ei_data = d[5]
+          if ei_data != 1:
+              sys.exit('期望小端，实际 EI_DATA=%d' % ei_data)
+          e_machine = struct.unpack_from('<H', d, 18)[0]
+          e_flags = struct.unpack_from('<I', d, 36)[0]
+          print('  Class : ELF32')
+          print('  Machine: %d' % e_machine)
+          print('  Flags : 0x%x' % e_flags)
+          if e_machine != 40:
+              sys.exit('期望 ARM(e_machine=40)，实际 %d' % e_machine)
+          print('  OK Machine: ARM')
+          SOFT, HARD = 0x200, 0x400
+          if e_flags & HARD:
+              sys.exit('ABI 是 hard-float(flags=0x%x)，设备用不了' % e_flags)
+          if not (e_flags & SOFT):
+              sys.exit('ABI 未标记 soft-float(flags=0x%x)' % e_flags)
+          print('  OK soft-float ABI')
+          PY
 
       - name: 准备发布文件
         run: |
           set -euxo pipefail
           TAG="${{ steps.ver.outputs.tag }}"
           cp -f dist/smswebhook "dist/smswebhook-$TAG"
-          # sha256 里只写文件名（不带 dist/ 前缀），这样用户下载后
-          # 在同一目录执行 `sha256sum -c sha256.txt` 能直接通过
+          chmod +x "dist/smswebhook-$TAG"
+
+          # 重新生成 sha256.txt，内容只含发布用文件。
+          # 只写文件名（不带 dist/ 前缀），用户下载后在同一目录执行
+          # `sha256sum -c sha256.txt` 能直接通过。
           {
             ( cd dist && sha256sum "smswebhook-$TAG" )
+            # 附上构建期记录的原始指纹（产物 + 工具链），便于溯源。
+            # 注意先读原文件再覆盖，避免边读边写导致内容丢失。
             if [ -f dist/sha256.txt ]; then
-              echo "# 原始产物与工具链指纹"
-              cat dist/sha256.txt
+              echo "# ---- 构建期原始指纹（产物与工具链）----"
+              sed 's/^/# /' dist/sha256.txt
             fi
           } > dist/sha256.txt.new
           mv -f dist/sha256.txt.new dist/sha256.txt
+          echo "=== 发布文件 ==="
           ls -l dist
+          echo "=== sha256.txt 内容 ==="
           cat dist/sha256.txt
 
       - name: 生成 Release 说明
