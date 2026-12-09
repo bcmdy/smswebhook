@@ -108,7 +108,14 @@ sh scripts/release.sh v1.0.0 --dry-run  # 演练，不做任何写操作
 sh scripts/release.sh v1.1.0-rc1 --prerelease
 ```
 
-产物为 `smswebhook-<tag>`（ARM32 静态二进制）与 `sha256.txt`。
+产物共三个：
+
+| 文件 | 说明 |
+|---|---|
+| `smswebhook` | 可直接推设备的二进制（文件名固定，无需改名） |
+| `smswebhook-<tag>.zip` | 带版本号归档，解压后得到 `smswebhook` |
+| `sha256.txt` | 所有文件的 sha256 |
+
 详见 [docs/release.md](docs/release.md)。
 
 `sh build.sh --help` 查看全部选项。

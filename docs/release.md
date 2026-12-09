@@ -81,8 +81,12 @@ CI 发布链路已于 commit `94cbccc` 实测通过（run 48223665939 全绿）�
 
 | 资产 | 大小 | 说明 |
 |---|---|---|
-| `smswebhook-v1.0.0` | 860,692 B | 由源码新编的 GCC 14 工具链编译 |
-| `sha256.txt` | 227 B | 产物 sha256 + 构建期指纹 |
+| `smswebhook` | 860,692 B | 由源码新编的 GCC 14 工具链编译，文件名可直接用 |
+| `smswebhook-v1.0.0.zip` | — | 带版本号归档 |
+| `sha256.txt` | — | 所有发布文件的 sha256 + 构建期指纹 |
+
+> 注：`v1.0.0` 发布时产物名为 `smswebhook-v1.0.0`（旧方案，需手动改名），
+> 后续版本已改为 `smswebhook` + `smswebhook-<tag>.zip`。
 
 注意：产物大小随工具链 GCC 版本变化（保底包 GCC 4.9.3 约 807 KB，
 新编包 GCC 14 约 860 KB），两者都在正常范围内，不影响功能。
@@ -147,12 +151,39 @@ Token 需要的权限：`contents: write`（创建 Release 与上传资产）。
 
 ## 四、产物
 
-发布两个文件：
+发布三个文件：
 
 | 文件 | 说明 |
 |---|---|
-| `smswebhook-<tag>` | ARM32 静态二进制，刷入设备用 |
-| `sha256.txt` | 产物与工具链的 sha256，便于溯源校验 |
+| `smswebhook` | ARM32 静态二进制，**文件名就是设备上要用的名字**，下载后可直接 `adb push` |
+| `smswebhook-<tag>.zip` | 带版本号的归档，内含 `smswebhook`（权限 0755） |
+| `sha256.txt` | 所有发布文件的 sha256，附构建期产物与工具链指纹 |
+
+### 为什么二进制叫 `smswebhook` 而不是 `smswebhook-<tag>`
+
+设备上的程序名固定是 `smswebhook`（`/mnt/userdata/smswebhook/smswebhook`），
+如果发布名带版本号，用户下载后还得手动改名才能推送替换。所以：
+
+- **二进制保持原名** `smswebhook` —— 开箱即用
+- **版本号放在 zip 包名里** —— 既能区分版本，又不影响使用
+
+zip 包内同样只有 `smswebhook`（不带版本号），且写入了 Unix 权限位 `0755`，
+解压后可直接执行。实测压缩率约 55%（807 KB → 444 KB）。
+
+### 下载后的用法
+
+```sh
+# 方式一：直接用裸二进制（最快）
+adb push smswebhook /mnt/userdata/smswebhook/smswebhook
+adb shell chmod 755 /mnt/userdata/smswebhook/smswebhook
+
+# 方式二：下载 zip 后解压
+unzip smswebhook-v1.0.0.zip
+adb push smswebhook /mnt/userdata/smswebhook/smswebhook
+
+# 校验完整性
+sha256sum -c sha256.txt
+```
 
 Release 说明默认自动生成，包含架构信息、产物大小、sha256 与最近提交记录。
 

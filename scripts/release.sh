@@ -272,8 +272,9 @@ else
 
 | 文件 | 说明 |
 |---|---|
-| \`smswebhook-$TAG\` | ARM32 静态二进制，刷入设备用 |
-| \`sha256.txt\` | 产物与工具链指纹 |
+| \`smswebhook\` | ARM32 静态二进制，**下载后可直接推设备** |
+| \`smswebhook-$TAG.zip\` | 同上，带版本号归档（内含 smswebhook） |
+| \`sha256.txt\` | 所有发布文件的 sha256 与工具链指纹 |
 
 - 架构: ARMv7-A / soft-float ABI / uClibc
 - 链接: 静态（无 PT_INTERP）
@@ -321,14 +322,44 @@ if [ "$DO_PUSH" = "1" ]; then
 	trap cleanup_release EXIT
 
 	if [ "$DRY_RUN" = "0" ]; then
-		# 准备上传文件：产物重命名 + sha256
-		cp -f "$ARTIFACT" "$WORK/smswebhook-$TAG"
+		# 准备上传文件。命名原则与 CI 保持一致：
+		#   · 二进制本身叫 smswebhook —— 推设备时就是这个名字，
+		#     带版本号用户还得手动改名才能用
+		#   · 版本信息放在 zip 包名里：smswebhook-<tag>.zip
+		#   · 裸二进制也一并上传，方便直接下载后推设备
+		cp -f "$ARTIFACT" "$WORK/smswebhook"
+		chmod 755 "$WORK/smswebhook"
+
+		# zip 内显式写入 Unix 权限位（0o755），解压后可直接执行
+		python3 - "$WORK" "$TAG" <<'PY'
+import os, stat, sys, zipfile
+
+work, tag = sys.argv[1], sys.argv[2]
+src = os.path.join(work, 'smswebhook')
+zip_path = os.path.join(work, 'smswebhook-%s.zip' % tag)
+
+st = os.stat(src)
+zi = zipfile.ZipInfo(filename='smswebhook', date_time=(2026, 1, 1, 0, 0, 0))
+zi.create_system = 3           # 3 = Unix，解压工具据此读权限位
+zi.external_attr = (stat.S_IMODE(st.st_mode) | stat.S_IFREG) << 16
+zi.compress_type = zipfile.ZIP_DEFLATED
+
+with zipfile.ZipFile(zip_path, 'w', allowZip64=True) as z:
+    z.writestr(zi, open(src, 'rb').read())
+print('  已生成 %s (%d 字节)' % (os.path.basename(zip_path),
+                                 os.path.getsize(zip_path)))
+PY
+
+		# sha256.txt：只列发布文件名，用户下载后可直接 sha256sum -c
 		{
-			printf '%s  %s\n' "$ARTIFACT_SHA" "smswebhook-$TAG"
+			( cd "$WORK" && sha256sum smswebhook "smswebhook-$TAG.zip" )
 			if [ -f "$ROOT/output/sha256.txt" ]; then
-				cat "$ROOT/output/sha256.txt"
+				echo "# ---- 构建期原始指纹（产物与工具链）----"
+				sed 's/^/# /' "$ROOT/output/sha256.txt"
 			fi
 		} > "$WORK/sha256.txt"
+		echo "  发布文件："
+		ls -l "$WORK" | sed 's/^/    /'
 	fi
 
 	# 组装 API 请求体
@@ -389,7 +420,7 @@ PY
 		UPLOAD_BASE=$(printf '%s' "$UPLOAD_URL" | sed 's/{.*}$//')
 
 		step "上传产物"
-		for f in "$WORK/smswebhook-$TAG" "$WORK/sha256.txt"; do
+		for f in "$WORK/smswebhook" "$WORK/smswebhook-$TAG.zip" "$WORK/sha256.txt"; do
 			NAME=$(basename "$f")
 			UP=$(curl -sS -w '\n%{http_code}' -X POST \
 				-H "Authorization: Bearer $TOKEN" \
@@ -407,10 +438,11 @@ PY
 		step "完成"
 		info "  Release: ${RELEASE_URL:-（见仓库 Releases 页面）}"
 		info "  版本:    $TAG"
-		info "  产物:    smswebhook-$TAG ($FILE_SIZE 字节)"
+		info "  产物:    smswebhook ($FILE_SIZE 字节)"
+		info "  归档:    smswebhook-$TAG.zip"
 	else
 		printf '  [dry-run] POST https://api.github.com/repos/%s/releases\n' "$REPO_SLUG"
-		printf '  [dry-run] 上传 smswebhook-%s 与 sha256.txt\n' "$TAG"
+		printf '  [dry-run] 上传 smswebhook、smswebhook-%s.zip 与 sha256.txt\n' "$TAG"
 	fi
 else
 	step "跳过发布（--no-push）"

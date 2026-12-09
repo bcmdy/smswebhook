@@ -524,22 +524,56 @@ jobs:
         run: |
           set -euxo pipefail
           TAG="${{ steps.ver.outputs.tag }}"
-          cp -f dist/smswebhook "dist/smswebhook-$TAG"
-          chmod +x "dist/smswebhook-$TAG"
 
-          # 重新生成 sha256.txt，内容只含发布用文件。
+          # 产物命名原则：
+          #   · 二进制本身必须叫 smswebhook —— 推到设备上就是这个文件名，
+          #     带版本号的话用户还得手动改名才能用
+          #   · 版本信息放在压缩包名里：smswebhook-<tag>.zip
+          #   · 同时保留裸二进制，方便直接下载后推设备（不想解压的场景）
+          # dist/smswebhook 已由「整理产物路径」步骤归一化好，这里只需确保可执行
+          test -f dist/smswebhook
+          chmod 755 dist/smswebhook
+
+          # 生成带版本号的 zip。不用 zip 命令（runner 不保证预装），
+          # 改用 python zipfile，并显式写入 Unix 权限位（0o755），
+          # 这样 unzip / Windows 解压后可直接执行。
+          python3 - "$TAG" <<'PY'
+          import os, stat, sys, zipfile
+
+          tag = sys.argv[1]
+          src = 'dist/smswebhook'
+          zip_name = 'dist/smswebhook-%s.zip' % tag
+
+          st = os.stat(src)
+          zi = zipfile.ZipInfo(filename='smswebhook', date_time=(2026, 1, 1, 0, 0, 0))
+          zi.create_system = 3           # 3 = Unix，解压工具据此读权限位
+          zi.external_attr = (stat.S_IMODE(st.st_mode) | stat.S_IFREG) << 16
+          zi.compress_type = zipfile.ZIP_DEFLATED
+
+          with zipfile.ZipFile(zip_name, 'w', allowZip64=True) as z:
+              z.writestr(zi, open(src, 'rb').read())
+
+          print('已生成 %s (%d 字节)' % (zip_name, os.path.getsize(zip_name)))
+          with zipfile.ZipFile(zip_name) as z:
+              for i in z.infolist():
+                  mode = (i.external_attr >> 16) & 0xFFFF
+                  print('  包内 %s 权限=0%o' % (i.filename, mode))
+          PY
+
+          # sha256.txt：列出所有发布文件的摘要。
           # 只写文件名（不带 dist/ 前缀），用户下载后在同一目录执行
           # `sha256sum -c sha256.txt` 能直接通过。
           {
-            ( cd dist && sha256sum "smswebhook-$TAG" )
+            ( cd dist && sha256sum smswebhook "smswebhook-$TAG.zip" )
             # 附上构建期记录的原始指纹（产物 + 工具链），便于溯源。
-            # 注意先读原文件再覆盖，避免边读边写导致内容丢失。
             if [ -f dist/sha256.txt ]; then
               echo "# ---- 构建期原始指纹（产物与工具链）----"
               sed 's/^/# /' dist/sha256.txt
             fi
           } > dist/sha256.txt.new
           mv -f dist/sha256.txt.new dist/sha256.txt
+
+          # 清理不再需要的裸产物副本（dist/smswebhook 保留）
           echo "=== 发布文件 ==="
           ls -l dist
           echo "=== sha256.txt 内容 ==="
@@ -566,16 +600,26 @@ jobs:
             } > "$OUT"
           fi
 
-          SIZE=$(stat -c%s "dist/smswebhook-$TAG")
-          SHA=$(sha256sum "dist/smswebhook-$TAG" | awk '{print $1}')
+          SIZE=$(stat -c%s dist/smswebhook)
+          SHA=$(sha256sum dist/smswebhook | awk '{print $1}')
+          ZSIZE=$(stat -c%s "dist/smswebhook-$TAG.zip")
           {
-            printf '| 文件 | 说明 |\n|---|---|\n'
-            printf '| `smswebhook-%s` | ARM32 静态二进制，刷入设备用 |\n' "$TAG"
-            printf '| `sha256.txt` | 产物与工具链指纹 |\n\n'
+            printf '| 文件 | 说明 | 大小 |\n|---|---|---|\n'
+            printf '| `smswebhook` | ARM32 静态二进制，**下载后可直接推设备** | %s 字节 |\n' "$SIZE"
+            printf '| `smswebhook-%s.zip` | 同上，带版本号归档（内含 smswebhook） | %s 字节 |\n' "$TAG" "$ZSIZE"
+            printf '| `sha256.txt` | 所有发布文件的 sha256 与工具链指纹 | — |\n\n'
             printf -- '- 架构: ARMv7-A / soft-float ABI / uClibc\n'
             printf -- '- 链接: 静态（无 PT_INTERP）\n'
-            printf -- '- 大小: %s 字节\n' "$SIZE"
-            printf -- '- sha256: `%s`\n\n' "$SHA"
+            printf -- '- 二进制 sha256: `%s`\n\n' "$SHA"
+            printf '### 使用方式\n\n'
+            printf '```sh\n'
+            printf '# 直接推设备（二进制文件名就是 smswebhook）\n'
+            printf 'adb push smswebhook /mnt/userdata/smswebhook/smswebhook\n'
+            printf 'adb shell chmod 755 /mnt/userdata/smswebhook/smswebhook\n\n'
+            printf '# 或先解压再推\n'
+            printf 'unzip smswebhook-%s.zip\n' "$TAG"
+            printf 'adb push smswebhook /mnt/userdata/smswebhook/smswebhook\n'
+            printf '```\n\n'
             printf '### 最近变更\n\n'
             printf '```\n'
             git log --oneline -10
@@ -595,7 +639,8 @@ jobs:
           prerelease: ${{ inputs.release_prerelease }}
           draft: false
           files: |
-            dist/smswebhook-${{ steps.ver.outputs.tag }}
+            dist/smswebhook
+            dist/smswebhook-${{ steps.ver.outputs.tag }}.zip
             dist/sha256.txt
           fail_on_unmatched_files: true
           # 用默认 GITHUB_TOKEN（job 已声明 contents: write）
