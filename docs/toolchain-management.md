@@ -64,8 +64,11 @@ build.sh                             构建入口，提供工具链选择
 ## 四、编译工具链
 
 ```sh
-# 默认：编译后自动推送，保留最近 3 份
+# 默认：自动探测最新正式版 Buildroot，编完自动推送，保留最近 3 份
 sh scripts/build-toolchain.sh
+
+# 指定具体版本（跳过探测）
+sh scripts/build-toolchain.sh --version 2026.08.2
 
 # 指定 Buildroot 版本
 sh scripts/build-toolchain.sh --version 2026.08.2
@@ -194,13 +197,29 @@ TC_KEEP=2 sh scripts/prune-toolchains.sh
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
-| `buildroot_version` | `2026.08.2` | Buildroot 版本 |
+| `buildroot_version` | `latest` | `latest` 自动探测最新正式版（当前 `2026.11`）；也可填具体版本 |
 | `keep` | `3` | 版本化包保留份数 |
 | `commit_result` | `true` | 编完是否自动提交回仓库 |
+
+**版本探测规则**（`scripts/build-toolchain.sh` 的 `resolve_latest_buildroot`）：
+
+1. 优先 `git ls-remote` 取 buildroot 仓库的 tag（快，无需下载）
+2. 解析出形如 `YYYY.MM` 或 `YYYY.MM.N` 的**正式版**，排除 `-rc` 预发布
+3. 按版本号排序取最大
+4. 取不到时回退解析 `buildroot.org/downloads/` 目录页
+5. 都失败则报错并要求用 `--version` 显式指定
+
+脚本会把最终采用的版本写到 `.buildroot-version` 文件，workflow 读取它
+拼 Buildroot 目录路径与缓存 key——因为输入可能是 `latest`，
+真实版本号只有脚本内部才知道。
 
 编译成功后 workflow 会 `git add toolchains/` 并推送，因此**下次 build.yml
 运行会自动用上最新工具链**（默认选择最新版本化包）。
 `permissions.contents: write` 用于此用途。
+
+**缓存策略**：只缓存 `.buildroot-cache/dl`（Buildroot 下载的源码包），
+按 defconfig 哈希区分。不缓存 `output/`——它含各包的 `.stamp_*` 编译标记，
+跨 Buildroot 版本复用会让 `make` 误判"已编译"而跳过，产出与版本不符的产物。
 
 脚本本身用 `--no-push` 调用——提交动作交给 workflow 步骤统一处理，
 这样提交逻辑与权限都在 CI 配置里，便于审计。

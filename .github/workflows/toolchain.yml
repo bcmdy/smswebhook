@@ -13,15 +13,22 @@ on:
   workflow_dispatch:
     inputs:
       buildroot_version:
-        description: 'Buildroot 版本'
+        description: >-
+          Buildroot 版本。填 latest 自动取最新正式版（当前为 2026.11），
+          也可填具体版本如 2026.11 / 2026.08.2 / 2026.05.3。
+          留空等同 latest。
         type: string
-        default: '2026.08.2'
+        default: 'latest'
       keep:
-        description: '版本化包保留份数'
+        description: >-
+          版本化包保留份数，超出从最旧删除。默认 3，建议 2~5。
+          保底包 toolchain.tar.gz 不受影响。
         type: string
         default: '3'
       commit_result:
-        description: '编译完成后自动提交回仓库'
+        description: >-
+          编译成功后是否自动提交 toolchains/ 回仓库。
+          勾选后下次 build.yml 会自动用上这个新工具链。
         type: boolean
         default: true
 
@@ -56,24 +63,24 @@ jobs:
           gcc --version | head -1
           bison --version | head -1
 
-      - name: 缓存 Buildroot 下载与构建
+      - name: 恢复 Buildroot 源码包缓存
         uses: actions/cache@v4
         with:
+          # dl/ 是 Buildroot 下载的源码包（gcc/binutils/uClibc 等 tarball），
+          # 与具体 Buildroot 版本基本无关，可跨版本复用，按 defconfig 区分即可。
           # 注意不要把源码树本身的路径放进缓存：actions/cache 恢复时会
           # 连带创建父目录，曾导致 buildroot-<ver>/ 变成只有 output/ 的
           # 空壳目录，脚本误判为"已有源码"而跳过下载。
-          path: |
-            .buildroot-cache/dl
-            .buildroot-cache/output
-          key: buildroot-tc-${{ inputs.buildroot_version }}-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
+          path: .buildroot-cache/dl
+          key: buildroot-dl-${{ hashFiles('.github/buildroot/smswebhook_toolchain_defconfig') }}
           restore-keys: |
-            buildroot-tc-${{ inputs.buildroot_version }}-
+            buildroot-dl-
 
       - name: 从 Buildroot 源码编译工具链
         run: |
           set -euxo pipefail
           chmod +x scripts/build-toolchain.sh scripts/prune-toolchains.sh
-          # 把缓存的下载/输出目录接到 Buildroot 期望的位置
+          # 把缓存的下载目录接到 Buildroot 期望的位置
           mkdir -p .buildroot
           if [ -d .buildroot-cache/dl ]; then
             rm -rf .buildroot/dl
@@ -81,11 +88,19 @@ jobs:
           fi
           # --no-push：脚本内不自行 git 提交，改为 workflow 步骤统一处理，
           #            这样提交逻辑与权限控制都在 CI 配置里，便于审计。
+          # BR_VERSION_OUT：让脚本把最终版本号写出来。输入可能是 latest，
+          #                 实际版本只有脚本探测后才知道，后面拼路径要用。
+          BR_VERSION_OUT="$PWD/.buildroot-version" \
           sh scripts/build-toolchain.sh \
             --version "${{ inputs.buildroot_version }}" \
             --keep "${{ inputs.keep }}" \
             --no-push \
             2>&1 | tee toolchain-build.log
+          # 记录实际版本供后续步骤使用
+          RESOLVED_VERSION=$(cat .buildroot-version)
+          test -n "$RESOLVED_VERSION"
+          echo "RESOLVED_VERSION=$RESOLVED_VERSION" >> "$GITHUB_ENV"
+          echo "实际 Buildroot 版本: $RESOLVED_VERSION"
           # 记录本次产出
           NEWEST=$(ls -1t toolchains/*.tar.gz | head -1)
           test -n "$NEWEST"
@@ -94,16 +109,14 @@ jobs:
           ls -lh "$NEWEST"
           sha256sum "$NEWEST" | tee toolchain-sha256.txt
 
-      - name: 保存 Buildroot 输出缓存
+      - name: 收集 Buildroot 源码包缓存
         if: always()
         run: |
           set -eux
+          # 只收集 dl/（下载的源码包）。output/ 不进缓存：
+          # 它含各包的 .stamp_* 编译标记，跨 Buildroot 版本复用会让
+          # make 误判"已编译"而跳过，导致产物与版本不符。
           mkdir -p .buildroot-cache
-          BR_DIR=".buildroot/buildroot-${{ inputs.buildroot_version }}"
-          if [ -d "$BR_DIR/output" ]; then
-            rsync -a --delete "$BR_DIR/output/" .buildroot-cache/output/ || \
-              cp -a "$BR_DIR/output/." .buildroot-cache/output/
-          fi
           if [ -d .buildroot/dl ]; then
             rsync -a .buildroot/dl/ .buildroot-cache/dl/ || true
           fi
@@ -115,7 +128,8 @@ jobs:
           echo "===== toolchain-build.log 尾部 ====="
           tail -n 150 toolchain-build.log 2>/dev/null || echo "(空)"
           echo "===== Buildroot 最终 .config 的 ABI 相关项 ====="
-          CFG=".buildroot/buildroot-${{ inputs.buildroot_version }}/.config"
+          BR_VER="${RESOLVED_VERSION:-${{ inputs.buildroot_version }}}"
+          CFG=".buildroot/buildroot-$BR_VER/.config"
           if [ -f "$CFG" ]; then
             grep -E 'BR2_ARM_(EABI|SOFT_FLOAT|EABIHF)|BR2_TOOLCHAIN_BUILDROOT_(UCLIBC|GLIBC)' \
                  "$CFG" || true

@@ -9,7 +9,9 @@
 #   sh scripts/build-toolchain.sh [选项]
 #
 # 选项：
-#   --version <v>     Buildroot 版本（默认 2026.08.2）
+#   --version <v>     Buildroot 版本。默认 latest = 自动探测最新正式版
+#                     （只认 YYYY.MM 或 YYYY.MM.N，排除 -rc 预发布）。
+#                     也可指定具体版本，如 --version 2026.11
 #   --out <路径>      指定输出包路径（默认 toolchains/tc-gcc<ver>-<时间戳>.tar.gz）
 #   --keep <n>        版本化包保留份数（默认 3）
 #   --no-push         编译完不提交推送（默认会推送）
@@ -31,7 +33,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DEFCONFIG="$ROOT/.github/buildroot/smswebhook_toolchain_defconfig"
 
-BR_VERSION=2026.08.2
+BR_VERSION=latest
 OUT=""
 KEEP=${TC_KEEP:-3}
 DO_PUSH=1
@@ -52,7 +54,7 @@ while [ $# -gt 0 ]; do
 		;;
 	*)
 		# 兼容旧用法：第一个位置参数当 Buildroot 版本，第二个当输出路径
-		if [ "$BR_VERSION" = "2026.08.2" ]; then
+		if [ "$BR_VERSION" = "latest" ]; then
 			BR_VERSION=$1
 		elif [ -z "$OUT" ]; then
 			OUT=$1
@@ -67,6 +69,64 @@ done
 
 TC_LIST_DIR="$ROOT/toolchains"
 MANIFEST="$TC_LIST_DIR/manifest.txt"
+
+# ------------------------------------------------------- 解析 Buildroot 版本 --
+# 支持 BR_VERSION=latest 或空，自动探测最新正式版。
+# 只认形如 YYYY.MM 或 YYYY.MM.N 的正式 tag，排除 -rc 预发布。
+resolve_latest_buildroot() {
+	# 优先 git ls-remote（快、无需下载）；失败再退回 buildroot.org 目录列表
+	if command -v git >/dev/null 2>&1; then
+		TAGS=$(git ls-remote --tags --refs \
+			https://github.com/buildroot/buildroot.git 2>/dev/null \
+			| sed 's|.*refs/tags/||' \
+			| grep -E '^[0-9]{4}\.[0-9]{2}(\.[0-9]+)?$' || true)
+		if [ -n "$TAGS" ]; then
+			# 按版本号排序取最大（sort -V 是 GNU 扩展，不可用时退回 sort -t. -k）
+			BEST=$(printf '%s\n' "$TAGS" | sort -V 2>/dev/null | tail -1 || true)
+			if [ -z "$BEST" ]; then
+				BEST=$(printf '%s\n' "$TAGS" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+			fi
+			if [ -n "$BEST" ]; then
+				printf '%s\n' "$BEST"
+				return 0
+			fi
+		fi
+	fi
+	# 兜底：解析下载目录页
+	if command -v curl >/dev/null 2>&1; then
+		BEST=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+			https://buildroot.org/downloads/ 2>/dev/null \
+			| sed -n 's/.*buildroot-\([0-9][0-9.]*\)\.tar\.gz.*/\1/p' \
+			| grep -E '^[0-9]{4}\.[0-9]{2}(\.[0-9]+)?$' \
+			| sort -V 2>/dev/null | tail -1 || true)
+		if [ -n "$BEST" ]; then
+			printf '%s\n' "$BEST"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+case "$BR_VERSION" in
+""|latest)
+	echo "== 探测最新 Buildroot 正式版 =="
+	if ! RESOLVED=$(resolve_latest_buildroot); then
+		echo "无法自动探测最新版本，请用 --version 指定，例如：" >&2
+		echo "  --version 2026.11" >&2
+		exit 1
+	fi
+	BR_VERSION=$RESOLVED
+	echo "   最新正式版: $BR_VERSION"
+	;;
+esac
+
+# 把最终采用的版本写到文件，供 CI 读取。
+# 因为输入可能是 latest，实际版本只有脚本内部才知道；
+# workflow 里拼 Buildroot 目录路径、缓存 key 等都需要真实版本号。
+if [ -n "${BR_VERSION_OUT:-}" ]; then
+	printf '%s\n' "$BR_VERSION" > "$BR_VERSION_OUT"
+fi
+echo "   最终 Buildroot 版本: $BR_VERSION"
 
 # 保底包：仓库根目录的 toolchain.tar.gz，任何情况下都不动它
 BASELINE_PKG="$ROOT/toolchain.tar.gz"

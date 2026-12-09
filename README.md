@@ -74,8 +74,11 @@ sh build.sh --toolchain list                 # 看有哪些可用
 只能从 Buildroot 源码自行构建（约 1 小时）：
 
 ```sh
-# 编译后自动推送到本仓库，保留最近 3 份
+# 自动探测最新正式版 Buildroot，编完推送到本仓库，保留最近 3 份
 sh scripts/build-toolchain.sh
+
+# 指定具体版本
+sh scripts/build-toolchain.sh --version 2026.08.2
 
 # 只编不推
 sh scripts/build-toolchain.sh --no-push
