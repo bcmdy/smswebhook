@@ -1,0 +1,4 @@
+# smswebhook 版本化工具链清单
+# 格式: <文件名> <sha256> <创建时间(UTC)> <gcc版本> <buildroot版本>
+# 保底包 toolchain.tar.gz 不在此清单内，永不删除
+tc-gcc14.4.0-20261209-033523.tar.gz c7730909d4f378900d1f9fb872f8708b2c18f1d7dbc170a3053e512bdad18f19 2026-12-09T03:35:25Z 14.4.0 2026.11
