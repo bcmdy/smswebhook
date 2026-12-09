@@ -208,14 +208,23 @@ jobs:
           set -euxo pipefail
           test -f output/smswebhook
           file output/smswebhook
+          # 优先用工具链自带的 readelf（与产出该二进制的 binutils 同源，
+          # 解析最可信）；精简包不含它时退回系统 readelf。
           READELF=.toolchain/toolchain/host/usr/bin/arm-buildroot-linux-uclibcgnueabi-readelf
           if [ ! -x "$READELF" ]; then
-            READELF=arm-linux-gnueabi-readelf
+            READELF=$(command -v readelf || true)
           fi
+          test -n "$READELF" || { echo "::error::找不到 readelf"; exit 1; }
+          echo "使用 readelf: $READELF"
+
           # 全部用变量 + case 判断，避免 `readelf | grep -q` 在 pipefail 下的
           # SIGPIPE 误报（grep -q 提前退出会让 readelf 返回非零）。
           HDR=$("$READELF" -h output/smswebhook)
           printf '%s\n' "$HDR"
+          case "$HDR" in
+          *"Class:"*"ELF32"*) echo "OK: ELF32" ;;
+          *) echo "::error::不是 ELF32"; exit 1 ;;
+          esac
           case "$HDR" in
           *Machine:*ARM*) echo "OK: Machine 为 ARM" ;;
           *) echo "::error::架构不是 ARM"; exit 1 ;;
@@ -223,14 +232,41 @@ jobs:
           FLAGS=$(printf '%s\n' "$HDR" | sed -n 's/.*Flags: *//p' | head -1)
           echo "ELF flags: $FLAGS"
           case "$FLAGS" in
-          *soft-float*) echo "OK: soft-float ABI" ;;
-          *) echo "::error::期望 soft-float ABI，实际为 $FLAGS"; exit 1 ;;
+          *"hard-float"*)
+            echo "::error::ABI 是 hard-float，设备用不了（$FLAGS）"; exit 1 ;;
+          *"soft-float"*)
+            echo "OK: soft-float ABI" ;;
+          *)
+            echo "::error::无法确认 soft-float ABI（$FLAGS）"; exit 1 ;;
           esac
           SEGS=$("$READELF" -l output/smswebhook)
           case "$SEGS" in
           *INTERP*) echo "::error::产物包含 PT_INTERP，不是静态链接"; exit 1 ;;
           *) echo "OK: 无 PT_INTERP（静态链接）" ;;
           esac
+
+          # python 交叉校验：独立于 binutils 直接读 ELF 头原始字节。
+          # e_machine 偏移 18（ARM=40），e_flags 偏移 36
+          #   EF_ARM_ABI_FLOAT_SOFT=0x200，HARD=0x400
+          python3 - output/smswebhook <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read(64)
+          if d[:4] != b'\x7fELF':
+              sys.exit('python: 不是 ELF')
+          if d[4] != 1 or d[5] != 1:
+              sys.exit('python: 期望 ELF32 小端')
+          em = struct.unpack_from('<H', d, 18)[0]
+          ef = struct.unpack_from('<I', d, 36)[0]
+          print('  python: e_machine=%d e_flags=0x%x' % (em, ef))
+          if em != 40:
+              sys.exit('python: 非 ARM')
+          if ef & 0x400:
+              sys.exit('python: hard-float')
+          if not (ef & 0x200):
+              sys.exit('python: 未标 soft-float')
+          print('OK  python: 与 readelf 结论一致')
+          PY
+
           SIZE=$(stat -c%s output/smswebhook)
           echo "产物大小: $SIZE 字节"
           if [ "$SIZE" -lt 300000 ]; then
@@ -377,44 +413,112 @@ jobs:
           BIN="${{ steps.art.outputs.bin }}"
           test -f "$BIN"
           file "$BIN"
+
           SIZE=$(stat -c%s "$BIN")
           echo "产物大小: $SIZE 字节"
           if [ "$SIZE" -lt 300000 ]; then
             echo "::error::产物仅 $SIZE 字节，疑似未编入 sqlite3"
             exit 1
           fi
-          # 用 python3 直接解析 ELF 头，不依赖额外安装的 binutils：
-          #   e_machine 在偏移 18（小端 2 字节），ARM = 40
-          #   e_flags   在偏移 36（小端 4 字节）
-          #   EF_ARM_ABI_FLOAT_SOFT = 0x200，HARD = 0x400
-          # 这样无需 apt-get，避免网络波动导致校验步骤失败。
+
+          # ============================================================
+          # ELF 校验：readelf 为主，python 交叉校验
+          #
+          # 为什么用两套：
+          #   · readelf 是 binutils 的规范实现，能正确解析 ARM 的
+          #     e_flags 与 .ARM.attributes，结果最可信
+          #   · python 直接读原始字节，独立于 binutils，可作为交叉验证
+          #   两者结论必须一致，任一失败或冲突都报错。
+          #
+          # 注意：系统自带的 readelf 就能读 ARM 二进制，
+          # 不需要安装 gcc-arm-linux-gnueabi（此前误以为需要）。
+          # ============================================================
+
+          command -v readelf >/dev/null 2>&1 || {
+            echo "::error::系统缺少 readelf"; exit 1; }
+
+          echo "---------- readelf 输出 ----------"
+          readelf -h "$BIN"
+          readelf -A "$BIN" 2>/dev/null || true
+
+          HDR=$(readelf -h "$BIN")
+
+          # 1) 必须是 ELF32
+          case "$HDR" in
+          *"Class:"*"ELF32"*) echo "OK  readelf: ELF32" ;;
+          *) echo "::error::readelf: 不是 ELF32"; exit 1 ;;
+          esac
+          # 2) 必须小端
+          case "$HDR" in
+          *"little endian"*) echo "OK  readelf: little endian" ;;
+          *) echo "::error::readelf: 不是小端"; exit 1 ;;
+          esac
+          # 3) 必须是 ARM
+          case "$HDR" in
+          *"Machine:"*"ARM"*) echo "OK  readelf: Machine ARM" ;;
+          *) echo "::error::readelf: 不是 ARM"; exit 1 ;;
+          esac
+          # 4) ABI 必须是 soft-float
+          R_FLAGS=$(printf '%s\n' "$HDR" | sed -n 's/.*Flags: *//p' | head -1)
+          echo "readelf Flags: $R_FLAGS"
+          case "$R_FLAGS" in
+          *"hard-float"*)
+            echo "::error::readelf: ABI 是 hard-float，设备用不了（$R_FLAGS）"
+            exit 1
+            ;;
+          *"soft-float"*)
+            echo "OK  readelf: soft-float ABI"
+            ;;
+          *)
+            echo "::error::readelf: 无法确认 soft-float ABI（$R_FLAGS）"
+            exit 1
+            ;;
+          esac
+          # 5) 必须静态链接（无 PT_INTERP）
+          SEGS=$(readelf -l "$BIN" 2>/dev/null || true)
+          case "$SEGS" in
+          *INTERP*)
+            echo "::error::readelf: 存在 PT_INTERP，不是静态链接"
+            exit 1
+            ;;
+          *)
+            echo "OK  readelf: 静态链接（无 PT_INTERP）"
+            ;;
+          esac
+
+          # ---------- python 交叉校验：直接读 ELF 头原始字节 ----------
+          # e_machine 偏移 18（2 字节，小端），ARM = 40
+          # e_flags   偏移 36（4 字节，小端）
+          #   EF_ARM_ABI_FLOAT_SOFT = 0x200
+          #   EF_ARM_ABI_FLOAT_HARD = 0x400
+          echo "---------- python 交叉校验 ----------"
           python3 - "$BIN" <<'PY'
           import struct, sys
           p = sys.argv[1]
           d = open(p, 'rb').read(64)
           if d[:4] != b'\x7fELF':
-              sys.exit('不是 ELF 文件')
-          ei_class = d[4]
-          if ei_class != 1:
-              sys.exit('期望 ELF32，实际 EI_CLASS=%d' % ei_class)
-          ei_data = d[5]
-          if ei_data != 1:
-              sys.exit('期望小端，实际 EI_DATA=%d' % ei_data)
+              sys.exit('python: 不是 ELF 文件')
+          if d[4] != 1:
+              sys.exit('python: 期望 ELF32，实际 EI_CLASS=%d' % d[4])
+          if d[5] != 1:
+              sys.exit('python: 期望小端，实际 EI_DATA=%d' % d[5])
           e_machine = struct.unpack_from('<H', d, 18)[0]
           e_flags = struct.unpack_from('<I', d, 36)[0]
-          print('  Class : ELF32')
-          print('  Machine: %d' % e_machine)
-          print('  Flags : 0x%x' % e_flags)
+          print('  e_machine = %d (ARM=40)' % e_machine)
+          print('  e_flags   = 0x%x' % e_flags)
           if e_machine != 40:
-              sys.exit('期望 ARM(e_machine=40)，实际 %d' % e_machine)
-          print('  OK Machine: ARM')
+              sys.exit('python: 期望 ARM，实际 e_machine=%d' % e_machine)
           SOFT, HARD = 0x200, 0x400
           if e_flags & HARD:
-              sys.exit('ABI 是 hard-float(flags=0x%x)，设备用不了' % e_flags)
+              sys.exit('python: ABI 是 hard-float(0x%x)' % e_flags)
           if not (e_flags & SOFT):
-              sys.exit('ABI 未标记 soft-float(flags=0x%x)' % e_flags)
-          print('  OK soft-float ABI')
+              sys.exit('python: 未标记 soft-float(0x%x)' % e_flags)
+          print('OK  python: Machine ARM + soft-float ABI')
           PY
+
+          echo "=========================================="
+          echo "OK  产物校验通过（readelf 与 python 结论一致）"
+          echo "=========================================="
 
       - name: 准备发布文件
         run: |
